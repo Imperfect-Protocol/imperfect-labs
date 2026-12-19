@@ -9,8 +9,15 @@ import { hash01, tileNoise2D } from "./rng";
 
 export const WORLD_SIZE = 48;
 
+/** World scale: one tile = 10 m; visibility fades out at a 2 km radius. */
+export const TILE_METRES = 10;
+export const VISIBILITY_RANGE_M = 2000;
+export const VISIBILITY_RADIUS_TILES = VISIBILITY_RANGE_M / TILE_METRES;
+/** Haze begins at 500 m and reaches full fog at 2 km. */
+export const HAZE_START_TILES = 50;
+
 /** The economy's working window default: centred on the world origin. */
-const DEFAULT_ORIGIN = -WORLD_SIZE / 2;
+export const DEFAULT_ORIGIN = -WORLD_SIZE / 2;
 
 export const SEA = 0.34;
 export const BEACH = 0.43;
@@ -29,6 +36,17 @@ export const RELIEF = 4.0;
  *  landforms read larger compared to houses. Applied to every noise cell
  *  in TerrainField and its WGSL twin alike. */
 export const FEATURE_SCALE = 1;
+
+/** The one salt schedule for the field's four noises, shared verbatim with
+ *  the WGSL twin: layer salt = seed * mul + add, sampled with `cells`
+ *  lattice cells. Keeping it here means reseeding moves the economy's CPU
+ *  field and the drawn ground together, so placement and `/show` agree. */
+export const NOISE_LAYERS = {
+  low: { mul: 3, add: 5, cells: (WORLD_SIZE / 5) * FEATURE_SCALE },
+  mid: { mul: 7, add: 11, cells: (WORLD_SIZE / 11) * FEATURE_SCALE },
+  fine: { mul: 11, add: 3, cells: (WORLD_SIZE / 23) * FEATURE_SCALE },
+  ore: { mul: 5, add: 7, cells: (WORLD_SIZE / 9) * FEATURE_SCALE },
+} as const;
 
 /** The render elevation (tiles, z) of a field height: water stays at the
  *  plane, land rises gently from the shoreline. */
@@ -95,10 +113,14 @@ export class TerrainField {
   flats: FlatPatch[] = [];
 
   constructor(readonly seed: number) {
-    this.low = tileNoise2D(seed + 101, (WORLD_SIZE / 5) * FEATURE_SCALE);
-    this.mid = tileNoise2D(seed + 202, (WORLD_SIZE / 11) * FEATURE_SCALE);
-    this.fine = tileNoise2D(seed + 303, (WORLD_SIZE / 23) * FEATURE_SCALE);
-    this.ore = tileNoise2D(seed + 404, (WORLD_SIZE / 9) * FEATURE_SCALE);
+    this.low = tileNoise2D(
+      seed * NOISE_LAYERS.low.mul + NOISE_LAYERS.low.add, NOISE_LAYERS.low.cells);
+    this.mid = tileNoise2D(
+      seed * NOISE_LAYERS.mid.mul + NOISE_LAYERS.mid.add, NOISE_LAYERS.mid.cells);
+    this.fine = tileNoise2D(
+      seed * NOISE_LAYERS.fine.mul + NOISE_LAYERS.fine.add, NOISE_LAYERS.fine.cells);
+    this.ore = tileNoise2D(
+      seed * NOISE_LAYERS.ore.mul + NOISE_LAYERS.ore.add, NOISE_LAYERS.ore.cells);
   }
 
   /** The continuous height, 0..1, at a global tile coordinate. */
@@ -174,6 +196,30 @@ export function generateTerrain(
 ): Terrain {
   const region = new TerrainField(seed).region(originI, originJ, WORLD_SIZE);
   return { size: WORLD_SIZE, seed, originI, originJ, tiles: region.tiles, heights: region.heights };
+}
+
+/** The patch heightmap: the ONE procedural height law, shared verbatim by
+ *  Convex server and browser client. terrainHeightMap is PER VERTEX: the
+ *  patch is 48×48 squares, the map is 49×49 corner heights (the GPU
+ *  evaluates the field at exactly these lattice points), h[j*49+i] =
+ *  field(originI+i, originJ+j). Pure procedural — no cuts, nothing
+ *  generated or stored. Server and client call this same function with
+ *  the same (seed, origin), so their heightmaps are the same array. */
+export const PATCH_VERTS = WORLD_SIZE + 1;
+
+export function patchHeights(
+  seed: number,
+  originI: number,
+  originJ: number
+): Float32Array {
+  const field = new TerrainField(seed);
+  const h = new Float32Array(PATCH_VERTS * PATCH_VERTS);
+  for (let j = 0; j < PATCH_VERTS; j++) {
+    for (let i = 0; i < PATCH_VERTS; i++) {
+      h[j * PATCH_VERTS + i] = field.heightAt(originI + i, originJ + j);
+    }
+  }
+  return h;
 }
 
 export function isWater(terrain: Terrain, i: number, j: number): boolean {

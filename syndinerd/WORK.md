@@ -1,5 +1,48 @@
 # WORK
 
+## agent-apikey-endpoint (syndinerd)
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/agent-apikey-endpoint.md](docs/agent-apikey-endpoint.md)
+
+Added/verified the Convex code-direct agent door for the Fetch.ai agent (@ArtificialGod): `POST /agent` `{code, command}` and `GET /agent/state?code=...`, both guarded by `SYNDINERD_API_KEY` (`Authorization: Bearer` or `x-api-key`, fail-closed when unset). Reuses `city.byCode` → `city.command` / `city.getCity`; existing sender-bound `/pair`, `/command`, `/state` routes unchanged. Implementation is in `app/convex/http.ts` with CORS/OPTIONS preflights.
+
+## agent-apikey-endpoint (syndinerd) — follow-up
+
+- Renamed Convex env/agent key to a single name: `SYNDINERD_API_KEY` (was `ARTIFICIALGOD_APIKEY`). Update Convex env: `npx convex env set SYNDINERD_API_KEY '<secret>'`.
+- Code: `app/convex/http.ts` reads `process.env.SYNDINERD_API_KEY` (Bearer/x-api-key, fail-closed).
+- Docs updated: `docs/agent-apikey-endpoint.md`, `INSTRUCTIONS.md` (and ENDPOINT.md/FETCHAI.md as needed).
+
+## url-code-entry (syndinerd)
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-16
+- **Status:** Done
+- **Completed:** 2026-12-16
+- **Details:** [docs/url-code-entry.md](docs/url-code-entry.md)
+
+Allow opening a town directly via `/?code=0x...`: resolve the code client-side and auto-enter in Convex mode; fall back to login (prefilled + error) for unknown/invalid code. Local mode (no `NEXT_PUBLIC_CONVEX_URL`) ignores the param and keeps existing local auto-entry behavior (no Convex resolver).
+
+- Follow-up: centre the map on initial load (`WorldView.centre()` once after GPU view creation) so the town/claim is in view.
+- Follow-up 2: fixed initial-centre race (default unfounded state could win) by centering on the first synced terrain and re-centering once when a founded city arrives. Changed Centre button to show current map location (`x, y`) and poll camera focus; new map shows `(0,0)` when at origin.
+- Follow-up 3: restored immediate centre on view creation (so first paint is centred) while keeping the terrain-sync recentre when founded state arrives.
+- Follow-up 4: when a command enters map-pick mode (`effects.select`), temporarily hide chat console; on map pick restore console only if it was open before picking. Canceling/sending a new command while picking also restores prior open state.
+- Follow-up 5: added map-pick cancel via `cancel` command and `Escape` key (restores chat if it was open before pick, clears placement preview). Removed "Artificial God" from navbar brand.
+- Follow-up 6: made navbar buttons/chips a consistent fixed height; centre button shows location and has hover/focus balloon "Click to centre the map". Added `centre/center` and `goto x y` (also `go to`, comma/space) local commands to move camera.
+
+## url-player-slug-entry (syndinerd)
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/url-player-slug-entry.md](docs/url-player-slug-entry.md)
+
+`/<player_name>` (e.g. `/merry_shipmas`) slug entry: parse/capitalise slug, generate random seed + random passphrase client-side, derive code via existing `makeCode`, and auto-enter (Convex `ensurePlayer` flow) with no login dialog. Adds one-time console greeting: `@syndinerd join <code>`. `/` and `/?code=` unchanged. Local mode (no Convex) falls back to normal local app (no slug auto-create; safe/non-breaking). Ref-guard prevents Fast Refresh double-create; hard reload creates a fresh game. `npm`/typecheck: `tsc --noEmit` passed (run unsandboxed if full build needed).
+
 ## multi-tile-rotated-templates
 
 - **Who:** ASI:One (ASI:Work session, 2026-12-12)
@@ -64,6 +107,32 @@ Fetch.ai agent bridge: `GET /api/god/state` (ledger + terrain) and
 `POST /api/god/agent` (run a God command in the player's name; optional
 `AGENT_TOKEN`; CORS open). Wasmer + Cloudflare domain deployment documented
 in the same file. Phase 2 moves the player's chat onto the shared server city.
+
+## url-player-slug-entry
+
+- **Who:** (syndinerd app coding session)
+- **Started:** 2026-12-17
+- **Status:** Planned
+- **Details:** [docs/url-player-slug-entry.md](docs/url-player-slug-entry.md)
+
+Open a fresh game via player-name slug: `/<player_name>` (e.g. `/merry_shipmas`) derives player name "Merry Shipmas" (`_`/`-` -> space, capitalise words), generates a random seed + random passphrase, derives code via existing `makeCode`, and auto-enters (ensurePlayer) with no login dialog. `/` unchanged; existing `/?code=` unchanged. On entry show a one-time console greeting with the pairing instruction: `@syndinerd join 0x...` (code from this town). No planner/scheduling logic in app; God/Convex unchanged.
+
+### Tasks (syndinerd app session)
+1. **Workflow:** create `docs/url-player-slug-entry.md` and keep this chapter updated before/during coding (branch/worktree; repo has uncommitted changes).
+2. **Slug route:** add `app/src/app/[player]/page.tsx` (or equivalent) that parses slug -> player name; rejects empty/invalid safely. Keep `/` and `/?code=` behaviour intact.
+3. **New-game auto-entry:** generate random seed (uint32, `crypto.getRandomValues`) + random passphrase (crypto-random, not stored/shown), compute `code = makeCode(name, seed, passphrase)`, persist via `rememberCode`, auto-enter with `GameEntry {code, playerName, seed}` (reuse existing ensurePlayer/backend flow). Guard against dev Fast Refresh double-create (ref). Hard reload creating a fresh game is acceptable.
+4. **Console greeting:** on this slug-created entry prepend a one-time God console message telling the player to pair the agent: `Tell @syndinerd on ASI:One: \`@syndinerd join 0x...\`` (include the real code). Do not log the code.
+5. **Coexistence/local mode:** no conflict with existing routes/assets; local mode (no `NEXT_PUBLIC_CONVEX_URL`) follows current safe local behaviour (document choice). No schema/economy/Convex changes, no planner logic.
+6. **Verify:** manual - `/merry_shipmas` lands in new town named "Merry Shipmas" with random seed + join greeting; `/` unchanged; `/?code=0x...` still resolves; typecheck/build clean (npm unsandboxed with approval per AGENTS).
+
+## agent-pairing-greeting (syndinerd)
+
+- **Who:** (syndinerd app coding session)
+- **Started:** 2026-12-17
+- **Status:** Planned
+- **Depends on:** url-player-slug-entry
+
+Ensure the pairing handoff matches agent contract (`join 0x<code>` / `@syndinerd join 0x<code>`). Greeting text must show the exact command and the town code. No other pairing logic in app (binding lives in fetch-ai agent; God unchanged).
 
 ## roadside-placement-and-preview
 
@@ -214,3 +283,569 @@ Rebalanced the town economy for a 40-square average commute: fish now sell at 4 
 - **Details:** [docs/balloon-chat-theme.md](docs/balloon-chat-theme.md)
 
 The building hover balloon now uses the chat console's glass theme: `var(--glass)` background (`rgba(14,18,24,0.72)`), `var(--glass-border)` edge, `var(--text)` white text, `backdrop-filter: blur(14px)` and a 10px radius; its numerals are wrapped by `BalloonNumbers` in `city-view.tsx` and coloured `var(--gold)`, the console's `<strong>` accent. Its old green-black palette and the app's only light-mode override are gone; `tsc --noEmit` and `next build` are clean.
+
+## hover-balloon-after-drag
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-13
+- **Status:** Done
+- **Completed:** 2026-12-13
+- **Details:** [docs/hover-balloon-after-drag.md](docs/hover-balloon-after-drag.md)
+
+`WorldView.onPointerEnd` now clears `dragMoved`, so hover picking (pointer cursor + balloon) resumes on the first pointer move after a map drag instead of waiting for another click to reset the flag. Verified in-browser after a synthetic drag; `tsc --noEmit` clean.
+
+## terrain-noise-salt-sync## terrain-noise-salt-sync
+
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-13
+- **Status:** Done
+- **Completed:** 2026-12-13
+- **Details:** [docs/terrain-noise-salt-sync.md](docs/terrain-noise-salt-sync.md)
+
+The reseeded CPU terrain (`seed * mul + add`) and its WGSL twin are back in sync: `NOISE_LAYERS` in `lib/world/terrain.ts` is now the single salt schedule, and `terrain-wgsl.ts` (low/mid/fine) plus `ground-clump.ts` (ore) interpolate it instead of the stale `s + 101/202/303/404` literals. Placement, the drawn ground and `/show` maps agree again. Verified in-browser (grass tile places a house, water tile refuses) and `tsc --noEmit` is clean.
+
+## roads-survive-state-round-trip
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14, secondary workspace)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/roads-survive-state-round-trip.md](docs/roads-survive-state-round-trip.md)
+
+Roads lived only in `terrain.tiles`, which `EconomyState` never carried — so the Convex migration's `new God(snapshot)` rebuilds (server + browser mirror) regenerated pristine terrain and wiped every road and concrete mark (68 road tiles → 0). The tile grid now travels in the state (`tiles: number[]` in `EconomyState`, emitted by `snapshot()`, restored in the constructor when it has the full 48×48 length). Verified: JSON round-trips keep road/concrete counts across repeated rebuilds, new buildings on a rebuilt God still connect to the hall, `tsc --noEmit` clean, 28 economy checks pass, in-browser render clean. NOTE: the same one-file change must land in the main workspace's god.ts, where the migration lives.
+
+## convex-migration
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14)
+- **Started:** 2026-12-14
+- **Status:** Done (backend activation pending the user's `npx convex login`)
+- **Completed:** 2026-12-14
+- **Details:** [docs/convex-migration.md](docs/convex-migration.md)
+
+SyndiNERD became a Convex app: the Artificial God and the Source of Truth run server-side in Convex mutations (players, cities, senders tables; ensurePlayer/getCity/command/place; HTTP /pair, /command, /state for the Fetch.ai agent with sender-address identity and 6-char pairing codes). The browser keeps a deterministic mirror God for previews and hover balloons only. Falls back to the local in-browser God until NEXT_PUBLIC_CONVEX_URL is set (written by `npx convex dev` after the one-time `npx convex login`). Verified: ledger JSON round-trip through a document preserves pending placements and all invariants; tsc clean; build clean; demo renders and plays in local mode.
+
+## player-seed-code-identity
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/player-seed-code-identity.md](docs/player-seed-code-identity.md)
+
+The Code (keccak256 of player\0seed\0passphrase, 0x + 16 hex) is now the
+only key to a town — computed in the browser, stored in Convex with the
+player name and seed, shared with the agent. New login dialog (create/login
+views, player + seed autocompletes from Convex, passphrase never stored,
+recent codes in the browser newest-first), navbar shows Player / Seed /
+abbreviated Code chip that copies on click. Worlds table `{seed, day}` keeps
+the world clock (max day reached); each player's own day counter starts at
+1 independently — my day 10 can be your day 1. Verified in headless Chrome:
+create flow, live hash, navbar chips, reload-to-login prefill.
+
+## patch-origin-and-serverheight
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14, secondary workspace)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/patch-origin-and-serverheight.md](docs/patch-origin-and-serverheight.md)
+
+Two mismatches broke the master rule (server heightmap == client heightmap): the terrain window origin was lost on rebuild (maps drew different patches), and the mirror God never re-applied the heightmap cuts. Fixes: `originI/originJ` now travel in `EconomyState`; the constructor re-applies every `state.flats` cut with min() (order-free — exact). The client can download its patch: Convex query `city.terrain` returns `{seed, originI, originJ, heights[2304], tiles[2304]}`, `Backend.terrain()` on both backends, and `/show serverheightmap` (debug index 6, new group-0 binding 6, r32float texture) draws the server's heights against `/show heightmap` (client). Relief mapping is force-disabled in every debug map — the salt-sync rewrite had dropped the `frame.features.y` gate from `surfaceZ`; restored. Also: "Login with code" now carries the freshly computed code over instead of blanking the form. Verified: 8/8 random-seed round-trips keep origin, tiles and all 2,304 heights; `/show serverheightmap` vs `/show heightmap` = 0 differing pixels across 1,024,000 sampled — before AND after a full logout/login round-trip through Convex; relief flat in debug maps; `tsc` clean, `next build` clean, 28 economy checks pass.
+
+## heightmap-one-law
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14, secondary workspace)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/patch-origin-and-serverheight.md](docs/patch-origin-and-serverheight.md)
+
+Reworked to the agreed heightmap spec. ONE procedural law: `patchHeights(seed, originI, originJ)` in `lib/world/terrain.ts` — `terrainHeightMap[x,y] = terrainFunction(x,y)`, no terrain generated, nothing stored — called verbatim by BOTH the Convex query `city.terrain` (server's view) and the client (`/show clientheightmap`, the mirror God's state). Three maps now: `/show heightmap` = the GPU's smooth full-screen view (shader `fieldHeight`); `/show clientheightmap` and `/show serverheightmap` = the SAME per-tile 48×48 cutout rendering of the shared heights texture (group-0 binding 6), fed by client state vs the Convex download — identical images whenever the states agree. Relief is ON by default in composite; debug maps always render flat (the salt-sync rewrite had dropped the `frame.features.y` gate from `surfaceZ` — restored). `/show caps`, `/enable <feature>` and `/disable <feature>` are back (lost in the Convex migration): feature toggles live on `WorldView.features`, and disabling relief reseats the buildings flat. Verified with real screenshot pixel-compare: server vs client heightmap = 0 differing pixels; caps lists relief mapping: on; disable/enable flip the composite; `tsc` clean, `next build` clean, 28 economy checks pass. GPU view matching the client view is the next step.
+
+## vertex-heightmaps-and-gpu-reseed
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14, secondary workspace)
+- **Started:** 2026-12-14
+- **Status:** Done
+- **Completed:** 2026-12-14
+- **Details:** [docs/patch-origin-and-serverheight.md](docs/patch-origin-and-serverheight.md)
+
+Heightmaps are now 49×49 PER VERTEX (PATCH_VERTS = 48 squares + 1 shared edge); building/road/index maps stay 48×48 per square. The vertex law lives in the shared God: a placed square's height is the min of its four corner vertices, and placing overwrites all four corners (buildings and roads both, so roads meet terraces flush through shared corners) — applied live by layPlaza/layRoad and replayed from the ledger in the constructor (`patchVertexHeights()`), so client mirror and Convex server run the identical code on the identical state. Maps are live at all times: pre-founding both `/show clientheightmap` and `/show serverheightmap` show the highlighted claim patch (the Convex query takes an optional origin; the shader reads the claim origin from frame.params.yz), and the founding pins and re-syncs them (state-change effect re-uploads the active map). The GPU-mismatch root cause was found and fixed: WorldView uploaded the world seed and built its TerrainField ONCE at canvas mount — before the backend state arrived, so it rendered a random seed forever; setTerrain now re-seeds the biome texel + CPU field whenever the seed changes. Verified: client vs server = 0 differing pixels (pre-founding, post-founding, and on the user's code 0x9818a6b713b10b09); GPU vs client went from 6.8% to 89.1% of patch pixels within 12 RGB (median 3 — residual is bilinear-vs-continuous interpolation and the flats-vs-vertex cut law around buildings); tsc clean; 28 economy checks pass.
+
+## agent-apikey-endpoint
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-14)
+- **Started:** 2026-12-14
+- **Status:** Duplicate (Won't Do)
+- **Details:** [docs/agent-apikey-endpoint.md](docs/agent-apikey-endpoint.md)
+
+Code-addressed, API-key-guarded HTTP door for the Fetch.ai agent:
+POST /agent {code, command} and GET /agent/state?code=…, authenticated by
+`Authorization: Bearer $SYNDINERD_API_KEY` (Convex env var, fail
+closed). Same God command path as the in-game chat; sender-bound routes
+unchanged.
+
+## autoplacement-dock-road-strip
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-17)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/autoplacement-dock-road-strip.md](docs/autoplacement-dock-road-strip.md)
+
+Live failure from the Fetch agent bridge: agent `build dock` auto-placed via
+`autoPlacePending()` → `findSpot()` returned a shoreline spot whose ROAD
+STRIP (1 tile beyond the plaza) was water; `spotInvalid()` refused it
+("The dock's road side must stand on dry land") and the build failed. Root
+cause: findSpot validates footprint + front plaza only and never looks at
+the road strip the dock's road will occupy. Fix: run the same road-strip
+check inside findSpot's candidate scan for docks, so the auto-placer only
+proposes spots that survive spotInvalid.
+
+Changed: `findSpot()` in `app/src/lib/economy/god.ts` now rejects dock
+candidates whose road strip (2 tiles beyond the front edge) is water or out
+of bounds before scoring them.
+
+## no-autoplace-agent-maps
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/no-autoplace-agent-maps.md](docs/no-autoplace-agent-maps.md)
+
+Remove server-side auto-place for agent commands: `POST /agent` no longer
+passes `autoPlace` or calls `God.autoPlacePending()` (method removed; the
+legacy `/api/god/agent` Next route loses its auto-place call too), so
+`build <kind>` without coords stays pending/select for the UI and
+`build <kind> at <x> <y>` is the agent's way to build. Add
+`GET /agent/maps?code=…` (same key auth, fail closed) serving
+server-produced maps from the Convex-side God: 49×49 per-vertex
+`serverheightmap`, 48×48 painted-tile `roadsmap`, `buildingsmap` occupancy,
+`indexmap` building ids with `buildingsById`, and a `labels` dictionary.
+
+Changed: `app/convex/city.ts` (`command` drops `autoPlace`, new `maps`
+query), `app/convex/http.ts` (`/agent` plain response, new `GET /agent/maps`
++ OPTIONS), `app/src/lib/economy/god.ts` (`autoPlacePending()` removed, new
+`maps()` bitmap accessor), `app/src/app/api/god/agent/route.ts` (legacy
+auto-place call removed). Verified: `npx tsc --noEmit` and `next build`
+clean; 15 offline God checks pass; deployed to dev and live-verified —
+`/agent/maps` 401/404/200 + OPTIONS 204, and an end-to-end maps-picked
+`build dock at 9 4` placed at local (39,3) with no `autoPlaced` in any
+response. Test town `ZZ NoAutoPlace Test` (0xdeadbeef00000001) stays in the
+dev DB as evidence; no delete path exists.
+
+## agent-builds-where-you-look
+
+- **Who:** Big Pickle (opencode) — queued for the Syndinerd session
+- **Started:** 2026-12-17
+- **Status:** Planned
+- **Details:** [docs/agent-builds-where-you-look.md](docs/agent-builds-where-you-look.md)
+
+User report from the agent flow: scrolling the map somewhere and asking the
+agent to build founds the town at world origin (0,0) — the agent's
+coordinate-founding path (`foundAtCoords`) hardcodes the origin while the
+click path uses the camera, and the camera lives only in the browser (no
+server-side field). Fix: persist the client's camera window origin
+(throttled), surface it via `/agent/identity` (+ maps for unfounded towns),
+and let the agent's coordinate founding resolve against the stored camera
+window. The Fetch agent needs no change once the server reports the window.
+
+## refactor-r0-harness
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/refactor-r0-harness.md](docs/refactor-r0-harness.md)
+
+R0 groundwork from SYNDINERD_PRODUCTION_REFACTOR.md. R0-1 test harness:
+installed `vitest` + `tsx`; promoted `.tmp-test/*` into `scripts/`
+(`no-autoplace-check.ts`, `convex-live.mjs`) and deleted `.tmp-test/`;
+`vitest.config.mts` + `tests/ledger.test.ts` (12 tests); removed the now-dead
+`scripts/alias-loader.mjs`; wired
+`npm run check` = typecheck + test + economy-check + no-autoplace-check
+(tsx runner — also fixes the old strip-types failure on TerrainField's
+parameter property). R0-2 `buildings/` scaffold: `spec.ts`, `geometry.ts`,
+8 per-kind files (spec + template + aliases + kind rules for dock/fishboat),
+`registry.ts` (kinds, ASSETS, TEMPLATES, ALIASES, rulesFor, findAsset,
+footprint helpers); `god.ts` (1840→1685 lines) re-exports ASSETS/
+FOUNDING_COST/types and calls the kind rules via the registry;
+`render/templates.ts` (318→123) is now only the GPU expander and import
+sites use `buildings/` directly. `tests/buildings-registry.test.ts` (18
+tests incl. dock road-strip + fishboat water-body/berth rules).
+
+Changed: `app/package.json` (+ vitest/tsx scripts), `app/vitest.config.mts`,
+`app/scripts/*`, `app/src/buildings/*` (new), `app/tests/*` (new),
+`app/src/lib/economy/god.ts`, `app/src/render/templates.ts`,
+`app/src/render/world-view.ts`, `app/src/render/ground-clump.ts`,
+`app/src/components/syndinerd-app.tsx`. Verified: `npm run check` exit 0
+(typecheck clean, 30 vitest tests, 28 economy checks, 15 no-autoplace
+checks); `next build` clean. Values unchanged — no agent mirror diff needed
+until Phase 1 adds kinds.
+
+## nexus-phase-1-industry
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-1-industry.md](docs/nexus-phase-1-industry.md)
+
+Nexus Phase 1 (from NEXUS_BUILDATHLON_PHASES.md): farm (9×9, 1,800cr, 20
+grain/day) → factory (5×5, 2,500cr, 20 grain→20 goods/day) → shopping_mall
+(7×3, 3,000cr, 60 goods/day at 6 credits, needs a road-connected factory;
+grain and unsold goods rot, no storage). New kinds landed directly as
+`buildings/farm.ts` (flat plains field patch), `buildings/factory.ts`,
+`buildings/shopping-mall.ts` + registry entries (aliases `grain farm`/`farm`,
+`factory`/`plant`, `shopping mall`/`mall`). `ledger.ts`: `GOODS_PRICE = 6`,
+optional grain/factory/mall inputs, grainUsed/goods* outputs, net includes
+goodsRevenue (defaults keep phase-0 fixtures identical). God: `mallSupply()`
+(factory-only mirror of marketSupply), advanceDay/status/catalogue/inspectById
+industry copy (only when industry kinds exist), `findSpot` farm grass+flat
+preference. `economy-check.mts`: +8 ledger + 9 God checks on a cumulative
+60-person industry town (45 checks total); vitest 43 tests (new ledger +
+registry cases).
+
+Changed: `app/src/buildings/{farm,factory,shopping-mall}.ts` (new),
+`buildings/{spec,registry}.ts`, `src/lib/economy/ledger.ts`,
+`src/lib/economy/god.ts`, `scripts/economy-check.mts`, `tests/*`,
+`docs/building-time-and-ledger.md`. Verified: `npm run check` exit 0
+(typecheck clean, 43 vitest, 45 economy, 15 no-autoplace), `next build`
+clean. Agent mirror re-diff (P1-AGENT-1/2) belongs to the Fetch Agent
+session — see SYNDINERD_MASTER.md.
+
+## refactor-r1-split-god
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/refactor-r1-split-god.md](docs/refactor-r1-split-god.md)
+
+R1 of SYNDINERD_PRODUCTION_REFACTOR.md: split the God (1,840 → 406 lines)
+into `economy/state.ts` (state/result types), `economy/placement/` (plot.ts
+Plot + stamp bitmaps, vertex-heights.ts VertexHeights, plaza.ts Plaza,
+road.ts RoadPlanner, spot-validator.ts SpotValidator, spot-finder.ts
+SpotFinder, facing.ts Facing + facingRot/facingName; water rules already in
+buildings/fishboat.ts from R0-2), `economy/people.ts` (People: isComplete/
+population/employed/committed/recomputePeople/marketSupply/mallSupply/
+completeCount/roadSquares/yardStores/count/has) and `economy/commands/`
+(context.ts CommandContext, format.ts, parser.ts, build.ts, found.ts,
+advance.ts, status.ts, catalogue.ts, random-city.ts, quote.ts — one handler
+per family; God.handle is a small dispatcher, read surface stays on God).
+`hashableJitter` deduped to `world/rng.ts` `hash01`; `frontPlazaTiles`
+geometry moved to `buildings/geometry.ts`.
+
+Changed: `app/src/lib/economy/{god,state,people,ledger}.ts`,
+`app/src/lib/economy/placement/*` (new), `app/src/lib/economy/commands/*`
+(new), `app/src/buildings/geometry.ts`, `scripts/economy-check.mts` (status
+via handle), `tests/commands-snapshot.test.ts` + fixture (new). Verified:
+`npm run check` exit 0 after every step (43 vitest incl. byte-identical
+17-command + click snapshot, 45 economy, 15 no-autoplace), `next build`
+clean; state shape and `/agent*` contract unchanged.
+
+## nexus-phase-2-services
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-2-services.md](docs/nexus-phase-2-services.md)
+
+Nexus Phase 2 (from NEXUS_BUILDATHLON_PHASES.md): civic services — dentist
+(2×2, 400cr, 2d, 2 people/12, welfare +1), hospital (7×3, 2,000cr, 8d, 8
+people/20, welfare +2), fire_services (4×2, 600cr, 3d, 3 people/15,
+welfare +1), police (2×2, 500cr, 3d, 3 people/15, welfare +1). Welfare
+grows the population cap: `People.welfare()` (completed services only),
+`capacityMultiplier()` = min(2, 1 + welfare/20), `homeCapacities()` =
+floor(provides × multiplier) + remainder to largest fractional shares
+(sums to `population`), used by `recomputePeople`; demand (fish/goods)
+follows the larger population; balloons show `welfare +N` and scaled home
+capacity; status adds a welfare sentence; catalogue adds the welfare rule.
+New kinds land as `buildings/{dentist,hospital,fire-services,police}.ts` +
+registry entries (aliases dentist/dental, hospital/clinic, fire
+station/services/brigade, police station/police).
+
+Changed: `app/src/buildings/{dentist,hospital,fire-services,police}.ts`
+(new), `buildings/{spec,registry}.ts`, `src/lib/economy/people.ts`,
+`src/lib/economy/god.ts` (`welfare()` read surface + balloons),
+`src/lib/economy/commands/{status,catalogue}.ts`,
+`scripts/economy-check.mts` (+9 checks on the cumulative 75-person
+services town → 54 total), `tests/welfare.test.ts` (new, 7 tests),
+`tests/buildings-registry.test.ts`, `tests/fixtures/commands-snapshot.json`
+(regenerated for the new kinds/welfare copy), `docs/building-time-and-ledger.md`.
+Verified: `npm run check` exit 0 (typecheck clean, 52 vitest, 54 economy,
+15 no-autoplace), `next build` clean. Agent mirror re-diff (P2-AGENT-1/2)
+belongs to the Fetch Agent session — see SYNDINERD_MASTER.md.
+
+## refactor-r2-ui-split
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/refactor-r2-ui-split.md](docs/refactor-r2-ui-split.md)
+
+R2 of SYNDINERD_PRODUCTION_REFACTOR.md: R2-1 split `syndinerd-app.tsx`
+(502 → 92 lines shell) into `components/url-entry.tsx` (`readUrlCode`,
+`isValidCode`, `UrlCodeLoading`, `ConvexUrlResolver`),
+`components/game.tsx` (`Game`, `placementPreview`, `WELCOME`) and
+`lib/commands/ui-commands.ts` (`parseUiCommand` + `runUiCommand` for
+`/show`, `/enable|/disable`, `centre`, `goto`, `cancel`), deleted the dead
+duplicated slug helpers (`parsePlayerSlug`/`randomSeed`/`randomPassphrase`)
+and a dead duplicate `clientheightmap` branch; R2-2 split `lib/backend.ts`
+(150 lines) into `lib/backend/{backend,local-backend,convex-backend}.ts`
+(interface unchanged, old file deleted).
+
+Changed: `app/src/components/{syndinerd-app,game,url-entry}.tsx`,
+`app/src/lib/commands/ui-commands.ts`, `app/src/lib/backend/*` (old
+`src/lib/backend.ts` deleted). Verified: `npm run check` exit 0 (52 vitest,
+54 economy, 15 no-autoplace), `next build` clean.
+
+## nexus-phase-3-leisure
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-3-leisure.md](docs/nexus-phase-3-leisure.md)
+
+Nexus Phase 3 (from NEXUS_BUILDATHLON_PHASES.md): leisure & culture — park
+(3×3, 300cr, 2d, peoplePer 24, no workers, welfare +1, flat green patch),
+cinema (3×2, 900cr, 4d, 5 people/20, leisure 3cr × min(pop/4, 30)/day),
+stadium (7×7, 5,000cr, 14d, 12 people/60, leisure pop/4/day). Leisure
+revenue is population-scaled; no new resource: `leisureUnits = floor(pop/4)`,
+`leisureRevenue = cinemas × 3 × min(units, 30) + stadiums × 1 × units`
+added to `settleDay` and `net`. New kinds land as
+`buildings/{park,cinema,stadium}.ts` + registry entries (aliases park;
+cinema/movie theatre/movie theater; stadium/arena — car_park still wins
+"car park"). advance/status/catalogue/balloons leisure copy (only when
+venues exist); park gets welfare +1 from the generic welfare line.
+
+Changed: `app/src/buildings/{park,cinema,stadium}.ts` (new),
+`buildings/{spec,registry}.ts`, `src/lib/economy/ledger.ts`,
+`src/lib/economy/god.ts`, `src/lib/economy/commands/{advance,status,catalogue}.ts`,
+`scripts/economy-check.mts` (+10 checks on the cumulative 98-settler
+leisure town → 64 total), `tests/{ledger,buildings-registry}.test.ts`,
+`tests/fixtures/commands-snapshot.json` (regenerated),
+`docs/building-time-and-ledger.md`. Verified: `npm run check` exit 0
+(typecheck clean, 59 vitest, 64 economy, 15 no-autoplace), `next build`
+clean. Agent mirror re-diff (P3-AGENT-1/2) belongs to the Fetch Agent
+session — see SYNDINERD_MASTER.md.
+
+## refactor-r3-render-cleanup
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/refactor-r3-render-cleanup.md](docs/refactor-r3-render-cleanup.md)
+
+R3 of SYNDINERD_PRODUCTION_REFACTOR.md: R3-1 `render/clumps/rot2.wgsl.ts`
+shared by the box/wedge clumps; all four clumps moved into `render/clumps/`;
+dead GPU picking removed (`drawPick`, `pickPipeline`, pick fragment
+functions/field); `MAX_BOX_INSTANCES`/`MAX_WEDGE_INSTANCES` exported from
+`render/templates.ts` and imported by the clumps. R3-2 `render/view-model.ts`
+(ViewModel: zoomBy/panDelta/claimOrigin/viewOrigin/centreTarget) drives
+world-view's camera/claim policy; `ground-clump.ts` overlay policy
+parameterised (`OverlayPolicy` cityLift/gridLift/maxCityTiles +
+DEFAULT_OVERLAY_POLICY, WGSL built by `groundWgsl(policy)`). R3-3 decided:
+removed the legacy local-mode agent bridge (`api/god/agent`, `api/god/state`,
+`lib/economy/god-server.ts`); kept stateless `POST /api/god` re-voicing.
+
+Changed: `app/src/render/clumps/*` (moved/new `rot2.wgsl.ts`),
+`app/src/render/{world-view,view-model,templates}.ts`,
+`app/src/app/api/god/{agent,state}` (deleted),
+`app/src/lib/economy/god-server.ts` (deleted). Verified: `npm run check`
+exit 0 (59 vitest, 64 economy, 15 no-autoplace), `next build` clean.
+
+## nexus-phase-4-waterfront
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-4-waterfront.md](docs/nexus-phase-4-waterfront.md)
+
+Nexus Phase 4 (from NEXUS_BUILDATHLON_PHASES.md, final phase): tourist_ship
+(1×2 on water, 1,800cr, 4d, 2 people, requires dock, tourism 20/day,
+dock-served within 5, ≤2 per dock independent of fishboats' 4) and
+car_mechanic (2×2, 700cr, 3d, 2 people/12, requires car_park, repairs
+15/day while any car park is complete). New kinds land as
+`buildings/{tourist-ship,car-mechanic}.ts` + registry entries (tourist_ship
+precedes fishboat in alias order so "pleasure boat" resolves to it while
+"boat" stays fishboat). Shared `buildings/berths.ts` (`dockWaterBody`,
+`berthAtDock`) serves both boat kinds (4 / 2 berths). `ledger.ts`:
+`tourismRevenue = touristShips × 20`, `mechanicRevenue =
+hasCompleteCarPark ? carMechanics × 15 : 0`, both in `net`; God copy
+(advance/status/catalogue/balloons); `recomputePeople` walks any `dockId`
+job's crew to its dock.
+
+Changed: `app/src/buildings/{tourist-ship,car-mechanic,berths}.ts` (new),
+`buildings/{spec,registry,fishboat}.ts`, `src/lib/economy/ledger.ts`,
+`src/lib/economy/god.ts`, `src/lib/economy/people.ts`,
+`src/lib/economy/commands/{advance,status,catalogue}.ts`,
+`scripts/economy-check.mts` (+10 checks on the cumulative 98-settler
+waterfront town → 74 total), `tests/{ledger,buildings-registry}.test.ts`,
+`tests/fixtures/commands-snapshot.json` (regenerated),
+`docs/building-time-and-ledger.md`. Verified: `npm run check` exit 0
+(typecheck clean, 67 vitest, 74 economy, 15 no-autoplace), `next build`
+clean. Agent mirror re-diff (P4-AGENT-1/2) belongs to the Fetch Agent
+session — see SYNDINERD_MASTER.md.
+
+## refactor-r4-server-polish
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/refactor-r4-server-polish.md](docs/refactor-r4-server-polish.md)
+
+R4 of SYNDINERD_PRODUCTION_REFACTOR.md: R4-1 typed Convex — `convex/city.ts`
+helpers on `QueryCtx`/`MutationCtx`, handlers inferred from validators, no
+`: any`/`as any` left; `convex/http.ts` typed `httpAction`/`Request`,
+`httpRouter()` un-cast, `agentIdentity` typed state, `agentMaps` null guard;
+`/agent*` errors now `{ok:false, error, message}` via `fail(...)` with the
+same `error` strings the Fetch agent matches (success shapes unchanged).
+R4-2 `app/README.md` rewritten to the new tree (buildings/, economy/ split,
+render/clumps + view-model, backend/, commands/, tests/scripts, ledger
+phases, checks); `app/AGENTS.md` gained the "new building = one file in
+`src/buildings/` + registry entry" note + economy/checks notes.
+
+Changed: `app/convex/{city,http}.ts`, `app/README.md`, `app/AGENTS.md`.
+Verified: `npm run check` exit 0 (67 vitest, 74 economy, 15 no-autoplace),
+`next build` clean.
+
+## graphics-textures-lightmaps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/graphics-textures-lightmaps.md](docs/graphics-textures-lightmaps.md)
+
+Implements the four chapters of `/Users/sadhbh/.opencode/plan/IMPERFECT_GRAPHICS_MASTER.md`: imperfect-graphics foundations (extended WebGPU types, Texture/Material/TextureCache, UV geometry channel, off-screen bake queue), SVG building textures sampled through an app rasterizer seam, GPU UV-space direct light map with raytraced OBB + terrain occlusion, and a lower-res Jacobi ping-pong radiosity bounce map; Syndinerd wires atlas textures, light maps, `/show lightmap|radiosity` and `/enable|/disable lightmap|radiosity`, retiring the old CPU shadow path. Merged `origin/syndinerd-convex` (including the clump/overlay refactor and 20 building kinds), then replaced the old SVG atlas with 10 SVG-authored PBR materials (albedo + normal + roughness) rasterized once at page load to 48×48 into GPU texture arrays; Town Hall uses smooth concrete + dark metal roof, House uses dark red brick + dark metal roof, with sensible material assignments for the other kinds. Verified: both library tsconfigs + app `tsc --noEmit` clean, vitest 67/67, economy-check 74/74, no-autoplace-check, `next build` clean, headless Chrome WebGPU screenshots show PBR-textured buildings, directional shadows and radiosity fill with zero WebGPU errors.
+
+
+
+## graphics-pipeline-variants
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Replaced runtime shader effect flags with compile-time pipeline/shader variants and staged render passes in Syndinerd: `RenderConfig` (`app/src/render/render-config.ts`), generated `wgslMaterial(config)` (omits disabled stages, unrolls 1×1/3×3/5×5 convolution kernels with only non-zero taps), relief/flat `terrainWgsl(relief)`, plain/PBR base variants, and separate base → light-map multiply → radiosity additive → haze alpha stages plus the specular glare convolution pass. Added settings-panel checkbox + slider controls for kernel size (1×1/3×3/5×5) and light-effect resolution (1×1/2×2/4×4), with a reduced-resolution depth prepass so glare stays depth-aware and WebGPU-valid at half/quarter resolution. Material textures remain deterministic 48×48 SVG-authored PBR maps rasterized once at page load and reused across all pipeline rebuilds; `LightMapController` caches by deterministic state key and re-bakes only on state/resolution changes. Verified: library web+Node tsconfigs and app `tsc --noEmit` clean, vitest 70/70, economy-check 74/74, no-autoplace-check, `next build` clean, headless Chrome WebGPU settings/slider sweep with zero console or WebGPU errors.
+
+## graphics-culling-mipmaps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added view-frustum culling and 3-level mipmaps: building box/wedge instances are culled per frame on CPU with per-part bounding spheres (all render stages and glare draw only visible instances), the ground mesh is chunked (32×32 tiles) and only frustum-intersecting chunks draw, and city/grid overlays skip when the 48×48 plot is outside the frustum. PBR material texture arrays generate 3 mip levels at load and sample with distance LOD; direct light maps and radiosity maps bake 3-level mip chains and sample trilinearly via unfilterable `textureLoad`. Also set defaults to kernel 3×3, light resolution 2×2, Shadow 30% ambient (slider 40) and Light 40%. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with zero console or GPU validation errors.
+
+## graphics-self-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added building self-shadows via a 1024² orthographic sun-depth `ShadowMap` baked on demand (when buildings, relief or sun change) over all box/wedge parts, with `materialSelfShadow` sampling using unrolled 3×3 PCF and surface bias in building base/glare shaders. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU against `?code=0x09cc50d1889de701` with zero console or GPU validation errors.
+
+## graphics-soft-self-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Upgraded the sun self-shadow map to 5 depth layers rendered from sun directions jittered by 0.5° in the sun tangent plane; building shaders accumulate light across the 5 directions and apply a 3×3 smoothing kernel [1 2 1; 2 4 2; 1 2 1]/16. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-lightmap-soft-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Moved 5-light soft-shadow accumulation into `LightMapBaker` bake time (5 sun directions offset 4° for direct + radiosity maps) and added a 7×7 log-normal ring-kernel smoothing pass at bake time, followed by the 3-level mip chain. Runtime self-shadowing uses a single main-direction shadow map with 3×3 smoothing. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-feature-map
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added per-material feature maps (windows on brick/concrete walls with a new window-glass PBR material) and a camera-space feature-map screen prepass that resolves material layer per pixel into an offscreen `rgba8unorm` texture; base PBR/radiosity/glare shaders read the screen feature map instead of resampling feature maps. Added Feature Map settings checkbox and compile-time variant. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-wood-doors
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Shifted the wood material from brick-red to warm brown timber and expanded feature maps to 48×96 side/front layouts so every wall material gets windows plus an entrance door (wooden, glazed, roller, gold-framed etc.) on the building's front face. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-stains
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added a weathered stain/grime/moss/rust PBR material (index 31) and scattered crisp stain patches across building wall/roof/boat feature maps, plus noise-driven stain patches on grass and roads in the camera-space feature-map prepass. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-bloom
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added final-stage bloom filter: scene renders into an off-screen texture, bright areas extract at half resolution, separable 9-tap Gaussian blur passes, and composite back onto the canvas. Added "Bloom Filter" settings checkbox and `/enable|/disable bloom` aliases. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-animation-on-demand
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added Animation checkbox and compile-time static grass/water shader variant; with animation off WorldView renders only on demand and reuses a retained scene/bloom still via PresentPass, drawing placement highlight as an overlay pass over the frozen image. Fixed settings polling causing repeated scene rebuilds by memoizing the God snapshot and skipping unchanged graphics state updates. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU idle FPS 0 with animation off — zero GPU errors.
+
+## graphics-animation-rate-steps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Changed animation framerate slider steps to 0, 1/32, 1/16, 1/8, 1/4, 1/2, 1 (0%, 3.125%, 6.25%, 12.5%, 25%, 50%, 100%) with frame-stride skipping in WorldView. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU — zero errors.
+
+## graphics-placement-celebration
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added placement celebration animations: a floating cost balloon ($cost) rises above the construction site for 3 seconds, and the selected footprint/plaza/road tiles briefly glow via HighlightClump flash intensity (works over the retained still even with Animation off). Backend.place now returns the placed building so click placements can trigger the celebration. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU (cost float appears and clears after 3s, zero GPU errors).

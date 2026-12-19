@@ -11,8 +11,9 @@
  * `RELIEF` tiles at full height and leaves water flat. The surface is still
  * sampled over an unbounded plane — panning never reaches an edge.
  */
-import { BEACH, RELIEF, SEA, WORLD_SIZE } from "@/lib/world/terrain";
-export const TERRAIN_WGSL = /* wgsl */ `
+import { BEACH, NOISE_LAYERS, RELIEF, SEA, WORLD_SIZE } from "@/lib/world/terrain";
+export function terrainWgsl(relief: boolean): string {
+  return /* wgsl */ `
 const SEA   : f32 = ${SEA};
 const BEACH : f32 = ${BEACH};
 const RELIEF: f32 = ${RELIEF};
@@ -62,6 +63,10 @@ fn worldSeed() -> i32 {
 // min(terrain, buildings, roads, boats) at the tile under the point —
 // the same law TerrainField.heightAt computes on the CPU, in O(1).
 @group(0) @binding(5) var<uniform> flats : array<vec4<f32>, ${1 + 3 * 12 * WORLD_SIZE}>;
+// binding 6 — the SERVER's 48×48 patch heights (r32float), uploaded by
+// WorldView.setServerHeights for the /show serverheight debug map. One
+// texel per patch square, texel (0,0) = the patch's global origin.
+@group(0) @binding(6) var serverHeights : texture_2d<f32>;
 
 fn flatClamp(hIn : f32, p : vec2<f32>) -> f32 {
   var h = hIn;
@@ -89,18 +94,24 @@ fn flatClamp(hIn : f32, p : vec2<f32>) -> f32 {
   return h;
 }
 
+// the shared salt schedule (NOISE_LAYERS in lib/world/terrain.ts)
+fn layerSalt(s : i32, mul : i32, add : i32) -> i32 {
+  return s * mul + add;
+}
+
 // the continuous field height, 0..1 (below SEA is water); named apart
 // from WGSL_COMMON's texture-reading heightAt.
 fn fieldHeight(p : vec2<f32>) -> f32 {
   let s = worldSeed();
-  return flatClamp(0.55 * value2(p, 9.6, s + 101)
-       + 0.30 * value2(p, 4.3636363, s + 202)
-       + 0.15 * value2(p, 2.0869565, s + 303), p);
+  return flatClamp(0.55 * value2(p, ${NOISE_LAYERS.low.cells}, layerSalt(s, ${NOISE_LAYERS.low.mul}, ${NOISE_LAYERS.low.add}))
+       + 0.30 * value2(p, ${NOISE_LAYERS.mid.cells}, layerSalt(s, ${NOISE_LAYERS.mid.mul}, ${NOISE_LAYERS.mid.add}))
+       + 0.15 * value2(p, ${NOISE_LAYERS.fine.cells}, layerSalt(s, ${NOISE_LAYERS.fine.mul}, ${NOISE_LAYERS.fine.add})), p);
 }
 
-// the drawn elevation in tiles: water is the z=0 plane, land rises gently
+// the drawn elevation in tiles: water is the z=0 plane, land rises gently.
+// This vertex variant is compiled with relief either on or flat.
 fn surfaceZ(p : vec2<f32>) -> f32 {
-  return max(fieldHeight(p) - SEA, 0.0) * RELIEF;
+${relief ? "  return max(fieldHeight(p) - SEA, 0.0) * RELIEF;" : "  return 0.0;"}
 }
 
 // the surface normal by central differences (SkyNERD's relief law)
@@ -111,3 +122,6 @@ fn groundNormal(p : vec2<f32>) -> vec3<f32> {
   return normalize(vec3<f32>(-dx, -dy, 1.0));
 }
 `;
+}
+
+export const TERRAIN_WGSL = terrainWgsl(true);
