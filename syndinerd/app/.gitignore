@@ -1,0 +1,13 @@
+node_modules/
+.next/
+.next-bundle/
+.tmp-test/
+out/
+.env
+.env.local
+.convex
+.agents
+.claude
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
