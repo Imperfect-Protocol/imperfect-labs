@@ -269,6 +269,27 @@ export function Game({ backend, initialMessages }: { backend: Backend; initialMe
   const population = snapshot.population;
   const employed = snapshot.employed;
 
+  // Celebrate newly added buildings regardless of which backend placed
+  // them (works even if a deployed server omits `placed` from the reply).
+  const seenBuildings = useRef<Set<number> | null>(null);
+  const buildingsInitialised = useRef(false);
+  useEffect(() => {
+    if (!backend.state) return;
+    const ids = snapshot.buildings.map((b) => b.id);
+    if (!buildingsInitialised.current) {
+      buildingsInitialised.current = true;
+      seenBuildings.current = new Set(ids);
+      return;
+    }
+    const seen = seenBuildings.current ?? new Set<number>();
+    for (const b of snapshot.buildings) {
+      if (seen.has(b.id)) continue;
+      seen.add(b.id);
+      cityRef.current?.celebratePlacement(b, ASSETS[b.kind].cost);
+    }
+    seenBuildings.current = seen;
+  }, [snapshot, backend.state]);
+
   // The heightmap views stay live: whenever the ledger changes (a
   // placement accepted, a founding pinned the patch) and a heightmap is
   // showing, it re-syncs — client map from the fresh mirror, server map
