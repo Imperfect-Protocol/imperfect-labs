@@ -717,3 +717,125 @@ phases, checks); `app/AGENTS.md` gained the "new building = one file in
 Changed: `app/convex/{city,http}.ts`, `app/README.md`, `app/AGENTS.md`.
 Verified: `npm run check` exit 0 (67 vitest, 74 economy, 15 no-autoplace),
 `next build` clean.
+
+## graphics-textures-lightmaps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/graphics-textures-lightmaps.md](docs/graphics-textures-lightmaps.md)
+
+Implements the four chapters of `/Users/sadhbh/.opencode/plan/IMPERFECT_GRAPHICS_MASTER.md`: imperfect-graphics foundations (extended WebGPU types, Texture/Material/TextureCache, UV geometry channel, off-screen bake queue), SVG building textures sampled through an app rasterizer seam, GPU UV-space direct light map with raytraced OBB + terrain occlusion, and a lower-res Jacobi ping-pong radiosity bounce map; Syndinerd wires atlas textures, light maps, `/show lightmap|radiosity` and `/enable|/disable lightmap|radiosity`, retiring the old CPU shadow path. Merged `origin/syndinerd-convex` (including the clump/overlay refactor and 20 building kinds), then replaced the old SVG atlas with 10 SVG-authored PBR materials (albedo + normal + roughness) rasterized once at page load to 48×48 into GPU texture arrays; Town Hall uses smooth concrete + dark metal roof, House uses dark red brick + dark metal roof, with sensible material assignments for the other kinds. Verified: both library tsconfigs + app `tsc --noEmit` clean, vitest 67/67, economy-check 74/74, no-autoplace-check, `next build` clean, headless Chrome WebGPU screenshots show PBR-textured buildings, directional shadows and radiosity fill with zero WebGPU errors.
+
+
+
+## graphics-pipeline-variants
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Replaced runtime shader effect flags with compile-time pipeline/shader variants and staged render passes in Syndinerd: `RenderConfig` (`app/src/render/render-config.ts`), generated `wgslMaterial(config)` (omits disabled stages, unrolls 1×1/3×3/5×5 convolution kernels with only non-zero taps), relief/flat `terrainWgsl(relief)`, plain/PBR base variants, and separate base → light-map multiply → radiosity additive → haze alpha stages plus the specular glare convolution pass. Added settings-panel checkbox + slider controls for kernel size (1×1/3×3/5×5) and light-effect resolution (1×1/2×2/4×4), with a reduced-resolution depth prepass so glare stays depth-aware and WebGPU-valid at half/quarter resolution. Material textures remain deterministic 48×48 SVG-authored PBR maps rasterized once at page load and reused across all pipeline rebuilds; `LightMapController` caches by deterministic state key and re-bakes only on state/resolution changes. Verified: library web+Node tsconfigs and app `tsc --noEmit` clean, vitest 70/70, economy-check 74/74, no-autoplace-check, `next build` clean, headless Chrome WebGPU settings/slider sweep with zero console or WebGPU errors.
+
+## graphics-culling-mipmaps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added view-frustum culling and 3-level mipmaps: building box/wedge instances are culled per frame on CPU with per-part bounding spheres (all render stages and glare draw only visible instances), the ground mesh is chunked (32×32 tiles) and only frustum-intersecting chunks draw, and city/grid overlays skip when the 48×48 plot is outside the frustum. PBR material texture arrays generate 3 mip levels at load and sample with distance LOD; direct light maps and radiosity maps bake 3-level mip chains and sample trilinearly via unfilterable `textureLoad`. Also set defaults to kernel 3×3, light resolution 2×2, Shadow 30% ambient (slider 40) and Light 40%. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with zero console or GPU validation errors.
+
+## graphics-self-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added building self-shadows via a 1024² orthographic sun-depth `ShadowMap` baked on demand (when buildings, relief or sun change) over all box/wedge parts, with `materialSelfShadow` sampling using unrolled 3×3 PCF and surface bias in building base/glare shaders. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU against `?code=0x09cc50d1889de701` with zero console or GPU validation errors.
+
+## graphics-soft-self-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Upgraded the sun self-shadow map to 5 depth layers rendered from sun directions jittered by 0.5° in the sun tangent plane; building shaders accumulate light across the 5 directions and apply a 3×3 smoothing kernel [1 2 1; 2 4 2; 1 2 1]/16. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-lightmap-soft-shadows
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Moved 5-light soft-shadow accumulation into `LightMapBaker` bake time (5 sun directions offset 4° for direct + radiosity maps) and added a 7×7 log-normal ring-kernel smoothing pass at bake time, followed by the 3-level mip chain. Runtime self-shadowing uses a single main-direction shadow map with 3×3 smoothing. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-feature-map
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added per-material feature maps (windows on brick/concrete walls with a new window-glass PBR material) and a camera-space feature-map screen prepass that resolves material layer per pixel into an offscreen `rgba8unorm` texture; base PBR/radiosity/glare shaders read the screen feature map instead of resampling feature maps. Added Feature Map settings checkbox and compile-time variant. Verified library/app typechecks, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-wood-doors
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Shifted the wood material from brick-red to warm brown timber and expanded feature maps to 48×96 side/front layouts so every wall material gets windows plus an entrance door (wooden, glazed, roller, gold-framed etc.) on the building's front face. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-stains
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added a weathered stain/grime/moss/rust PBR material (index 31) and scattered crisp stain patches across building wall/roof/boat feature maps, plus noise-driven stain patches on grass and roads in the camera-space feature-map prepass. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-bloom
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added final-stage bloom filter: scene renders into an off-screen texture, bright areas extract at half resolution, separable 9-tap Gaussian blur passes, and composite back onto the canvas. Added "Bloom Filter" settings checkbox and `/enable|/disable bloom` aliases. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU with `?code=0x09cc50d1889de701` — zero GPU errors.
+
+## graphics-animation-on-demand
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Added Animation checkbox and compile-time static grass/water shader variant; with animation off WorldView renders only on demand and reuses a retained scene/bloom still via PresentPass, drawing placement highlight as an overlay pass over the frozen image. Fixed settings polling causing repeated scene rebuilds by memoizing the God snapshot and skipping unchanged graphics state updates. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU idle FPS 0 with animation off — zero GPU errors.
+
+## graphics-animation-rate-steps
+
+- **Who:** Nexus Auto (opencode)
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+- **Details:** [docs/graphics-pipeline-variants.md](docs/graphics-pipeline-variants.md)
+
+Changed animation framerate slider steps to 0, 1/32, 1/16, 1/8, 1/4, 1/2, 1 (0%, 3.125%, 6.25%, 12.5%, 25%, 50%, 100%) with frame-stride skipping in WorldView. Verified typecheck, vitest 70/70, `next build`, and headless Chrome WebGPU — zero errors.

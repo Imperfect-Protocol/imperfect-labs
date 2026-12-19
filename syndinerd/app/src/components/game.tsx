@@ -1,10 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CityView from "@/components/city-view";
 import type { CityViewHandle } from "@/components/city-view";
 import Navbar from "@/components/navbar";
+import CompassRose from "@/components/compass-rose";
+import SettingsPanel from "@/components/settings-panel";
 import ChatConsole, { ChatMessage } from "@/components/chat-console";
+import type { GraphicsSettingsState } from "@/components/city-view";
 import { ASSETS, EconomyState, FISH_PRICE, God, STARTING_CREDITS, BuildingKind } from "@/lib/economy/god";
 import { rotatedFootprint } from "@/buildings/registry";
 import { patchHeights } from "@/lib/world/terrain";
@@ -38,9 +41,23 @@ function placementPreview(god: God, kind: BuildingKind, rotRequest: number, auto
   };
 }
 
+function sameGraphicsSettings(a: GraphicsSettingsState, b: GraphicsSettingsState): boolean {
+  if (a.kernelEnabled !== b.kernelEnabled || a.kernelSize !== b.kernelSize
+    || a.lightResEnabled !== b.lightResEnabled || a.lightResDivisor !== b.lightResDivisor
+    || a.animationEnabled !== b.animationEnabled || a.animationRate !== b.animationRate
+    || a.shadow !== b.shadow || a.light !== b.light || a.fps !== b.fps
+    || a.features.length !== b.features.length) return false;
+  for (let i = 0; i < a.features.length; i++) {
+    if (a.features[i].key !== b.features[i].key
+      || a.features[i].label !== b.features[i].label
+      || a.features[i].on !== b.features[i].on) return false;
+  }
+  return true;
+}
+
 export const WELCOME: ChatMessage = {  role: "god",
   text:
-    `I am the Artificial God of an endless coast. The land runs on forever — drag to wander, scroll to zoom; the bright 48×48 plot is wherever you are looking.\n\n` +
+    `I am the Artificial God of an endless coast. The land runs on forever — drag to wander, hold Ctrl and drag to rotate/tilt, scroll to zoom; the bright 48×48 plot is wherever you are looking.\n\n` +
     `Raising the Town Hall costs **1,000 credits** of your **${STARTING_CREDITS.toLocaleString("en-US")}**. ` +
     `Say \`build town hall\` and point at the ground: hover to preview the footprint, then click to found it. ` +
     `Every work rises the same way — \`build a house\` and click the map, or name an exact spot: \`build a house at 5,5\` (1,1 is the plot's north-east corner; the first number counts west from the east edge, the second south from the north edge). ` +
@@ -66,7 +83,19 @@ export function Game({ backend, initialMessages }: { backend: Backend; initialMe
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [tilesVersion, setTilesVersion] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettingsState>({
+    features: [],
+    kernelEnabled: true, kernelSize: 3,
+    lightResEnabled: true, lightResDivisor: 2,
+    animationEnabled: true, animationRate: 25,
+    shadow: 76, light: 64, fps: 0,
+  });
   const cityRef = useRef<CityViewHandle | null>(null);
+  const updateGraphics = useCallback((s: GraphicsSettingsState | undefined) => {
+    if (!s) return;
+    setGraphicsSettings((prev) => (sameGraphicsSettings(prev, s) ? prev : s));
+  }, []);
   const didDemo = useRef(false);
   const isDemo = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("demo");
 
@@ -90,6 +119,46 @@ export function Game({ backend, initialMessages }: { backend: Backend; initialMe
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cancelPick]);
+
+  // Keep the settings checkboxes in sync while the panel is open (the
+  // chat /enable and /disable commands share the same toggles).
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const tick = () => updateGraphics(cityRef.current?.graphicsSettings());
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [settingsOpen, updateGraphics]);
+
+  const toggleFeature = useCallback((key: string, on: boolean) => {
+    cityRef.current?.setFeature(key, on);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
+
+  const setKernelSmoothing = useCallback((enabled: boolean, size: 1 | 3 | 5) => {
+    cityRef.current?.setKernelSmoothing(enabled, size);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
+
+  const setLightResolution = useCallback((enabled: boolean, divisor: 1 | 2 | 4) => {
+    cityRef.current?.setLightResolution(enabled, divisor);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
+
+  const setAnimation = useCallback((enabled: boolean, rate: number) => {
+    cityRef.current?.setAnimation(enabled, rate);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
+
+  const setShadow = useCallback((value: number) => {
+    cityRef.current?.setShadow(value);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
+
+  const setLightPower = useCallback((percent: number) => {
+    cityRef.current?.setLightPower(percent);
+    updateGraphics(cityRef.current?.graphicsSettings());
+  }, [updateGraphics]);
 
   const send = useCallback(
     async (text: string) => {
@@ -194,7 +263,9 @@ export function Game({ backend, initialMessages }: { backend: Backend; initialMe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend.ready]);
 
-  const snapshot = god.snapshot();
+  // Stable across unrelated UI re-renders (settings poll, chat, FPS);
+  // only a new mirror God or tile edit produces fresh arrays.
+  const snapshot = useMemo(() => god.snapshot(), [god, tilesVersion]);
   const population = snapshot.population;
   const employed = snapshot.employed;
 
@@ -243,6 +314,22 @@ export function Game({ backend, initialMessages }: { backend: Backend; initialMe
         busy={busy}
         onCentre={() => cityRef.current?.centre()}
         getFocus={() => cityRef.current?.focus() ?? [0, 0]}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => setSettingsOpen((open) => !open)}
+      />
+      <SettingsPanel
+        open={settingsOpen}
+        settings={graphicsSettings}
+        onToggle={toggleFeature}
+        onKernel={setKernelSmoothing}
+        onLightRes={setLightResolution}
+        onAnimation={setAnimation}
+        onShadow={setShadow}
+        onLightPower={setLightPower}
+      />
+      <CompassRose
+        getYaw={() => cityRef.current?.getViewYaw() ?? -Math.PI / 4}
+        getElevation={() => cityRef.current?.getViewElevation() ?? 1.0}
       />
       <ChatConsole
         messages={messages}
