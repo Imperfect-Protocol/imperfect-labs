@@ -1,9 +1,9 @@
 /**
- * THE AI STATE CONTROL CHARTS — four stacked faces above the log table:
+ * THE AI STATE CONTROL CHARTS — four stacked faces in the left side panel:
  * Steering X, Steering Y, Rudder, Throttle. Each face carries the
  * instructor's line, the AI's line, and a translucent 25% band between
- * them. Vertices are the ControlTrace's 20 ms frames, newest at the
- * right edge.
+ * them. Vertices are the ControlTrace's 10 ms frames drawn every 1 px,
+ * newest at the right edge.
  *
  * This module is pure drawing: the geometry is exported so tests can
  * check the vertices without a browser canvas.
@@ -11,14 +11,28 @@
 import {
   CONTROL_CHANNELS, channelFraction, type ControlTrace,
 } from "./control-trace.js";
+import { UNIFIED_TENSOR_IDS } from "./unified-tensor-view.js";
 
 /** The area between the two hands is filled at 25% opacity. */
 export const BAND_ALPHA = 0.25;
-/** Horizontal distance between adjacent 20 ms vertices, in CSS pixels. */
-export const CHART_SAMPLE_SPACING = 5.0;
+/** Horizontal distance between adjacent 10 ms vertices, in CSS pixels. */
+export const CHART_SAMPLE_SPACING = 1.0;
+/** Fixed vertical height of one control face; faces do not stretch to fill
+ *  the panel, leaving room for future plots below. */
+export const CHART_FACE_HEIGHT = 64;
+/** Gap between faces so the panel background shows between plots. */
+export const CHART_FACE_GAP = 4;
+export const TENSOR_FACE_HEIGHT = 36;
+export const CHART_GROUP_HEADER_HEIGHT = 20;
+export const CHART_GROUP_GAP = 10;
+export const CHART_SECTION_GAP = 10;
 export const INSTRUCTOR_COLOR = "#35c8ff";
 export const AI_COLOR = "#ff9f45";
-export const BAND_COLOR = "#7fc8ff";
+export const BAND_COLOR = "#ff9f45";
+export const TENSOR_COLORS = [
+  "#57d9a3", "#3c82ff", "#ffb84a", "#8ce2ff", "#7aa2f7",
+  "#b48cff", "#ff80c5", "#ff6a7a", "#ffd666",
+] as const;
 
 export interface ChartPoint {
   readonly x: number;
@@ -34,7 +48,7 @@ export interface ControlChartFace {
 }
 
 /**
- * Map the trace's 20 ms frames into one chart face. Every frame is a
+ * Map the trace's 10 ms frames into one chart face. Every frame is a
  * vertex — no decimation, no decision-tick resampling.
  */
 export function controlChartContentWidth(trace: ControlTrace,
@@ -45,15 +59,24 @@ export function controlChartContentWidth(trace: ControlTrace,
 
 export function controlChartFace(
   trace: ControlTrace, channel: number, width: number, height: number,
-  label: string,
+  label: string, startIndex: number = 0,
+  endIndex: number = trace.frames.length - 1,
 ): ControlChartFace {
   const frames = trace.frames;
-  const points = (hand: "instructor" | "ai"): ChartPoint[] =>
-    frames.map((frame, index) => ({
-      x: index * CHART_SAMPLE_SPACING,
-      y: (1.0 - channelFraction(channel, frame[hand][channel] ?? 0.0))
-        * height,
-    }));
+  const start = Math.max(0, Math.min(frames.length - 1, startIndex));
+  const end = Math.max(start - 1, Math.min(frames.length - 1, endIndex));
+  const points = (hand: "instructor" | "ai"): ChartPoint[] => {
+    const out: ChartPoint[] = [];
+    for (let index = start; index <= end; index++) {
+      const frame = frames[index]!;
+      out.push({
+        x: (index - start) * CHART_SAMPLE_SPACING,
+        y: (1.0 - channelFraction(channel, frame[hand][channel] ?? 0.0))
+          * height,
+      });
+    }
+    return out;
+  };
   const instructor = points("instructor");
   const ai = points("ai");
   return {
@@ -64,9 +87,11 @@ export function controlChartFace(
 
 export function allControlChartFaces(
   trace: ControlTrace, width: number, faceHeight: number,
+  startIndex: number = 0, endIndex: number = trace.frames.length - 1,
 ): readonly ControlChartFace[] {
   return CONTROL_CHANNELS.map((entry) =>
-    controlChartFace(trace, entry.channel, width, faceHeight, entry.label));
+    controlChartFace(trace, entry.channel, width, faceHeight, entry.label,
+      startIndex, endIndex));
 }
 
 function strokeFace(ctx: CanvasRenderingContext2D, face: ControlChartFace,
@@ -83,31 +108,56 @@ function strokeFace(ctx: CanvasRenderingContext2D, face: ControlChartFace,
   ctx.beginPath();
   points(face.band);
   ctx.closePath();
-  ctx.fillStyle = `rgba(127, 200, 255, ${BAND_ALPHA})`;
+  ctx.fillStyle = `rgba(255, 159, 69, ${BAND_ALPHA})`;
   ctx.fill();
   ctx.lineWidth = 1.2;
-  ctx.strokeStyle = AI_COLOR;
-  ctx.beginPath();
-  points(face.ai);
-  ctx.stroke();
   ctx.strokeStyle = INSTRUCTOR_COLOR;
   ctx.beginPath();
   points(face.instructor);
   ctx.stroke();
+  // Draw the AI line last so it sits on top of the instructor line and
+  // is visibly present even when the two controls coincide.
+  ctx.strokeStyle = AI_COLOR;
+  ctx.beginPath();
+  points(face.ai);
+  ctx.stroke();
 }
 
-/** Paint all four faces into the AI State tab's control canvas. */
+/** Paint the four control faces plus grouped tensor-output plots into the
+ *  left side panel's control canvas. The panel scrolls vertically; the
+ *  canvas fits the panel width and shows the newest samples that fit at
+ *  1 px per 10 ms tick. */
 export function drawControlCharts(canvas: HTMLCanvasElement,
                                   trace: ControlTrace): void {
   const scroller = canvas.parentElement;
   const viewportWidth = scroller?.clientWidth ?? canvas.clientWidth;
-  const cssHeight = canvas.clientHeight;
-  if (viewportWidth <= 0 || cssHeight <= 0) {
+  if (viewportWidth <= 0) {
     return;
   }
-  const wasAtRight = scroller === null || scroller === undefined
-    || scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 8.0;
-  const contentWidth = controlChartContentWidth(trace, viewportWidth);
+  const faceHeight = CHART_FACE_HEIGHT;
+  const gap = CHART_FACE_GAP;
+  const contentWidth = Math.max(1, Math.floor(viewportWidth));
+  const frames = trace.frames;
+  const latest = frames[frames.length - 1];
+  const tensorGroups = latest === undefined ? []
+    : UNIFIED_TENSOR_IDS.map((id) => ({
+      id, series: latest.outputs[id] ?? [],
+    })).filter((group) => group.series.length > 0);
+  let cssHeight = CHART_GROUP_HEADER_HEIGHT
+    + faceHeight * CONTROL_CHANNELS.length
+    + gap * (CONTROL_CHANNELS.length - 1);
+  if (tensorGroups.length > 0) {
+    cssHeight += CHART_SECTION_GAP;
+    tensorGroups.forEach((group, groupIndex) => {
+      cssHeight += CHART_GROUP_HEADER_HEIGHT;
+      cssHeight += group.series.length * TENSOR_FACE_HEIGHT
+        + Math.max(0, group.series.length - 1) * gap;
+      if (groupIndex < tensorGroups.length - 1) {
+        cssHeight += CHART_GROUP_GAP;
+      }
+    });
+  }
+  canvas.style.height = `${cssHeight}px`;
   canvas.style.width = `${contentWidth}px`;
   const dpr = window.devicePixelRatio || 1;
   const pixelWidth = Math.max(1, Math.round(contentWidth * dpr));
@@ -122,13 +172,28 @@ export function drawControlCharts(canvas: HTMLCanvasElement,
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, contentWidth, cssHeight);
-  const faceHeight = cssHeight / CONTROL_CHANNELS.length;
-  const faces = allControlChartFaces(trace, contentWidth, faceHeight);
+  const capacity = Math.max(1,
+    Math.floor(contentWidth / CHART_SAMPLE_SPACING));
+  const startIndex = Math.max(0, frames.length - capacity);
+  const endIndex = frames.length - 1;
   ctx.font = "10px monospace";
   ctx.textBaseline = "top";
-  faces.forEach((face, index) => {
-    const y = index * faceHeight;
-    ctx.fillStyle = index % 2 === 0 ? "#071320" : "#0a1725";
+  ctx.fillStyle = INSTRUCTOR_COLOR;
+  ctx.font = "600 10px monospace";
+  ctx.textBaseline = "middle";
+  ctx.fillText("CONTROL TRACE", 4, CHART_GROUP_HEADER_HEIGHT / 2);
+  ctx.strokeStyle = "rgba(53, 200, 255, 0.22)";
+  ctx.beginPath();
+  ctx.moveTo(4, CHART_GROUP_HEADER_HEIGHT - 2);
+  ctx.lineTo(contentWidth - 4, CHART_GROUP_HEADER_HEIGHT - 2);
+  ctx.stroke();
+  ctx.font = "10px monospace";
+  ctx.textBaseline = "top";
+  const controlFaces = allControlChartFacesCompat(trace, contentWidth,
+    faceHeight, startIndex, endIndex);
+  controlFaces.forEach((face, index) => {
+    const y = CHART_GROUP_HEADER_HEIGHT + index * (faceHeight + gap);
+    ctx.fillStyle = index % 2 === 0 ? "#160e07" : "#1a1108";
     ctx.fillRect(0, y, contentWidth, faceHeight);
     ctx.strokeStyle = "rgba(53, 200, 255, 0.12)";
     ctx.beginPath();
@@ -138,16 +203,78 @@ export function drawControlCharts(canvas: HTMLCanvasElement,
     strokeFace(ctx, face, 0, y);
     ctx.fillStyle = INSTRUCTOR_COLOR;
     ctx.fillText(face.label, 6, y + 3);
-    if (index === 0) {
-      ctx.fillStyle = INSTRUCTOR_COLOR;
-      ctx.fillText("instructor", Math.max(6.0, contentWidth - 104), y + 3);
-      ctx.fillStyle = AI_COLOR;
-      ctx.fillText("AI", Math.max(6.0, contentWidth - 36), y + 3);
-    }
   });
-  // Follow the newest 20 ms vertex unless the person has deliberately
-  // scrolled left to inspect earlier history.
-  if (scroller !== null && scroller !== undefined && wasAtRight) {
-    scroller.scrollLeft = scroller.scrollWidth;
-  }
+  let y = CHART_GROUP_HEADER_HEIGHT + faceHeight * CONTROL_CHANNELS.length
+    + gap * (CONTROL_CHANNELS.length - 1);
+  if (tensorGroups.length > 0) y += CHART_SECTION_GAP;
+  tensorGroups.forEach((group, groupIndex) => {
+    const color = TENSOR_COLORS[groupIndex % TENSOR_COLORS.length]!;
+    ctx.fillStyle = color;
+    ctx.font = "600 10px monospace";
+    ctx.textBaseline = "middle";
+    ctx.fillText(group.id, 4, y + CHART_GROUP_HEADER_HEIGHT / 2);
+    ctx.strokeStyle = "rgba(53, 200, 255, 0.22)";
+    ctx.beginPath();
+    ctx.moveTo(4, y + CHART_GROUP_HEADER_HEIGHT - 2);
+    ctx.lineTo(contentWidth - 4, y + CHART_GROUP_HEADER_HEIGHT - 2);
+    ctx.stroke();
+    y += CHART_GROUP_HEADER_HEIGHT;
+    ctx.font = "9px monospace";
+    ctx.textBaseline = "top";
+    group.series.forEach((series, seriesIndex) => {
+      const plotY = y + seriesIndex * (TENSOR_FACE_HEIGHT + gap);
+      ctx.fillStyle = seriesIndex % 2 === 0 ? "#02060a" : "#04090f";
+      ctx.fillRect(0, plotY, contentWidth, TENSOR_FACE_HEIGHT);
+      ctx.strokeStyle = "rgba(53, 200, 255, 0.10)";
+      ctx.beginPath();
+      ctx.moveTo(0, plotY + TENSOR_FACE_HEIGHT / 2);
+      ctx.lineTo(contentWidth, plotY + TENSOR_FACE_HEIGHT / 2);
+      ctx.stroke();
+      const points: ChartPoint[] = [];
+      let latestValue = 0;
+      for (let index = startIndex; index <= endIndex; index++) {
+        const frame = frames[index]!;
+        const value = frame.outputs[group.id]?.[seriesIndex]?.value ?? 0;
+        latestValue = value;
+        points.push({
+          x: (index - startIndex) * CHART_SAMPLE_SPACING,
+          y: plotY + (1.0 - Math.max(0, Math.min(1, value)))
+            * TENSOR_FACE_HEIGHT,
+        });
+      }
+      if (points.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(points[0]!.x, plotY + TENSOR_FACE_HEIGHT);
+        for (const point of points) ctx.lineTo(point.x, point.y);
+        ctx.lineTo(points[points.length - 1]!.x, plotY + TENSOR_FACE_HEIGHT);
+        ctx.closePath();
+        ctx.fillStyle = `${color}1f`;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(points[0]!.x, points[0]!.y);
+        for (let i = 1; i < points.length; i++) {
+          ctx.lineTo(points[i]!.x, points[i]!.y);
+        }
+        ctx.lineWidth = 1.1;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#c9e4f2";
+      ctx.fillText(series.label, 6, plotY + 3);
+      ctx.fillStyle = "#45606e";
+      ctx.textAlign = "right";
+      ctx.fillText(latestValue.toFixed(2), contentWidth - 4, plotY + 3);
+      ctx.textAlign = "left";
+    });
+    y += group.series.length * TENSOR_FACE_HEIGHT
+      + Math.max(0, group.series.length - 1) * gap;
+    if (groupIndex < tensorGroups.length - 1) y += CHART_GROUP_GAP;
+  });
+}
+
+function allControlChartFacesCompat(
+  trace: ControlTrace, width: number, faceHeight: number,
+  startIndex: number, endIndex: number,
+): readonly ControlChartFace[] {
+  return allControlChartFaces(trace, width, faceHeight, startIndex, endIndex);
 }

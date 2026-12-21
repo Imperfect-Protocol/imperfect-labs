@@ -1,11 +1,15 @@
 /**
- * THE 20 ms CONTROL TRACE — one frame per Flight School tick (50 Hz).
+ * THE 10 ms CONTROL TRACE — one frame per Flight School tick (100 Hz).
  *
  * Both hands are recorded side by side: the instructor's eased ideal
  * path and the AI's own proposed lever targets. The chart is a pure
  * observation of those frames; nothing here writes to a control.
  */
 import { SURFACE_LIMITS } from "../physics/surfaces.js";
+import type { AstraSeriesValue } from "./astra-monitor.js";
+
+export type TensorSeriesOutputs =
+  Readonly<Record<string, readonly AstraSeriesValue[]>>;
 
 /** The chart's four faces, in the machine's lever channel order. */
 export const CONTROL_CHANNELS = [
@@ -15,15 +19,17 @@ export const CONTROL_CHANNELS = [
   { label: "Throttle", channel: 3 },
 ] as const;
 
-/** FlightSchool.dt — one vertex per 20 ms. */
-export const TRACE_SECONDS_PER_TICK = 0.02;
-/** Six seconds of history (300 vertices at 50 Hz). */
-export const TRACE_CAPACITY = 300;
+/** FlightSchool.dt — one vertex per 10 ms. */
+export const TRACE_SECONDS_PER_TICK = 0.01;
+/** Six seconds of history (600 vertices at 100 Hz). */
+export const TRACE_CAPACITY = 600;
 
 export interface ControlFrame {
   readonly tick: number;
   readonly instructor: readonly number[];
   readonly ai: readonly number[];
+  /** Unified tensor output classes sampled at this same 10 ms tick. */
+  readonly outputs: TensorSeriesOutputs;
 }
 
 export class ControlTrace {
@@ -31,13 +37,15 @@ export class ControlTrace {
 
   constructor(readonly capacity: number = TRACE_CAPACITY) {}
 
-  /** Record both hands' four levers for this 20 ms tick. */
+  /** Record both hands' four levers for this 10 ms tick. */
   sample(tick: number, instructor: ArrayLike<number>,
-         ai: ArrayLike<number>): void {
+         ai: ArrayLike<number>,
+         outputs: TensorSeriesOutputs = {}): void {
     this.frames_.push({
       tick,
       instructor: Array.from(instructor),
       ai: Array.from(ai),
+      outputs,
     });
     if (this.frames_.length > this.capacity) {
       this.frames_.shift();

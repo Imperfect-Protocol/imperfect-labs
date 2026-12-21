@@ -30,7 +30,7 @@
  * or the restart button ever starts anything over.
  *
  * The clock is a fixed-dt accumulator: wall time x speed becomes sim
- * ticks at exactly 1/50 s each — physics never sees a variable dt.
+ * ticks at exactly 1/100 s (10 ms) each — physics never sees a variable dt.
  */
 import { mphOf, vsHundredsOf, altFtOf, rpmOf } from "./units.js";
 import {
@@ -44,9 +44,8 @@ import {
   AstraMonitor, type AstraSnapshot, type AstraTensorView,
 } from "./astra-monitor.js";
 import type { Aircraft } from "../physics/aircraft.js";
-import {
-  BootPretrainer, type BootPretrainRow, type BootWorkerHandle,
-} from "./boot-pretrain.js";
+import type { BootPretrainRow } from "./boot-pretrain.js";
+import { UnifiedBootPretrainer } from "./unified-boot-pretrainer.js";
 import { FlightSchool, elementNameOf, RNG0_STATE, RNG0_INC }
   from "../learning/school.js";
 import { NumpyPcg64 } from "../core/rng.js";
@@ -59,7 +58,11 @@ import type { ControlMode } from "../learning/guardian.js";
 import { controlModeLabel } from "../learning/guardian.js";
 import { FlightInstruments } from "../learning/instruments.js";
 import { TRIM_SPEED } from "../learning/flight.js";
-import { drawBrainView } from "./boot-brain.js";
+import { drawBrainView, setBrainGpuDevice } from "./boot-brain.js";
+import {
+  UNIFIED_TENSOR_IDS, UNIFIED_TENSOR_SPECS,
+} from "./unified-tensor-view.js";
+import { preloadLessonWeights } from "./weights-store.js";
 import { ServoPolicy } from "../learning/servo-tensor.js";
 import type { Scene, SceneAircraft } from "./scene.js";
 import { LandUse } from "./land.js";
@@ -67,6 +70,9 @@ import {
   DEFAULT_FEATURES, GpuWorldRenderer,
   type RenderFeatures, type TimeOfDay, type WgpuCanvasElement,
 } from "imperfect-graphics";
+import {
+  GpuTensorEngine, type WgpuDeviceLike,
+} from "../brain/gpu/index.js";
 
 /** The library's minimal WebGPU canvas shape (HTMLCanvasElement at
  *  runtime; the DOM lib has no "webgpu" overload). */
@@ -87,12 +93,13 @@ interface GoldenLesson {
   goals: { label: string; fraction: number }[];
 }
 
-const DT = 0.02;
+const DT = 0.01;
 
 const els = {
   app: document.getElementById("app")!,
   bar: document.getElementById("bar")!,
   sideGrip: document.getElementById("sideGrip")!,
+  leftGrip: document.getElementById("leftGrip")!,
   bottomGrip: document.getElementById("bottomGrip")!,
   sky: document.getElementById("sky") as HTMLCanvasElement,
   status: document.getElementById("status")!,
@@ -109,9 +116,12 @@ const els = {
   zoomReset: document.getElementById("zoomReset") as HTMLButtonElement,
   timeOfDay: document.getElementById("timeOfDay") as HTMLSelectElement | null,
   lensFlare: document.getElementById("lensFlare") as HTMLSelectElement | null,
+  brightness: document.getElementById("brightness") as HTMLInputElement | null,
   badge: document.getElementById("badge")!,
   tabWiki: document.getElementById("tabWiki")!,
   tabAi: document.getElementById("tabAi")!,
+  stage: document.getElementById("stage") as HTMLElement,
+  leftPanel: document.getElementById("leftPanel") as HTMLElement,
   aiControlPanel: document.getElementById("aiControlPanel") as HTMLElement,
   aiControlsChart: document.getElementById("aiControlsChart") as HTMLCanvasElement,
   aiTable: document.getElementById("aiTable")!,
@@ -126,6 +136,9 @@ const els = {
   worldCanvasR: document.getElementById("worldCanvasR") as HTMLCanvasElement | null,
   lightCanvasL: document.getElementById("lightCanvasL") as HTMLCanvasElement | null,
   lightCanvasR: document.getElementById("lightCanvasR") as HTMLCanvasElement | null,
+  glareCanvas: document.getElementById("glareCanvas") as HTMLCanvasElement | null,
+  glareCanvasL: document.getElementById("glareCanvasL") as HTMLCanvasElement | null,
+  glareCanvasR: document.getElementById("glareCanvasR") as HTMLCanvasElement | null,
   cockpitCanvas: document.getElementById("cockpitCanvas") as HTMLCanvasElement,
   controlsCanvas: document.getElementById("controlsCanvas") as HTMLCanvasElement,
   boot: document.getElementById("boot") as HTMLElement,
@@ -139,11 +152,15 @@ const els = {
 
 /** The scenario ids: every lesson name, then the drone attack waves. */
 const WAVES_SCENARIO = "drone-attack-waves";
+/** The opening classroom scenario: Lesson 11 — Steep Turn Left 180. */
+const DEFAULT_SCENARIO = "steep_turn_left_180";
 
 // --- the world renderer: the GPU pipeline when the browser grants one
 // (the cockpit falls back to its CPU path per frame otherwise) --------
 const renderFeatures: RenderFeatures = { ...DEFAULT_FEATURES };
 let gpuWorld: GpuWorldRenderer | null = null;
+/** Queued GPU tensor inference on the same device as the renderer. */
+let gpuTensorEngine: GpuTensorEngine | null = null;
 /** The side viewport panes' own renderers — created on the MAIN
  *  renderer's device once it exists (one device, three canvases);
  *  empty until then (and forever on the CPU-path machines — the
@@ -154,6 +171,7 @@ const sideWorlds: GpuWorldRenderer[] = [];
   const textures = {
     heights: world.heightsOf(),
     biomes: world.biomesOf(),
+    smooth: world.smoothWeightsOf(),
   };
   void GpuWorldRenderer.create(gpuCanvas(els.worldCanvas), textures)
     .then(async (renderer) => {
@@ -161,8 +179,15 @@ const sideWorlds: GpuWorldRenderer[] = [];
       if (gpuWorld === null) {
         return;
       }
+      setBrainGpuDevice(gpuWorld.gpuDevice);
+      gpuTensorEngine = new GpuTensorEngine({
+        device: gpuWorld.gpuDevice.device as unknown as WgpuDeviceLike,
+      });
+      syncGpuPretrained();
       gpuWorld.setFeatures(renderFeatures);
       gpuWorld.setTimeOfDay(RENDER_STATE.tod);
+      gpuWorld.setBrightness(RENDER_STATE.brightness);
+      gpuWorld.setFlare(flareModeOf(RENDER_STATE.flare));
       // the side panes: the same world on the same device, one
       // renderer per strip canvas
       const sides = await Promise.all([
@@ -175,6 +200,8 @@ const sideWorlds: GpuWorldRenderer[] = [];
         if (side !== null) {
           side.setFeatures(renderFeatures);
           side.setTimeOfDay(RENDER_STATE.tod);
+          side.setBrightness(RENDER_STATE.brightness);
+          side.setFlare(flareModeOf(RENDER_STATE.flare));
           sideWorlds.push(side);
         }
       }
@@ -189,7 +216,6 @@ const FEATURE_CHECKS: readonly (readonly [string,
   ["cbGlare", "glare"],
   ["cbHaze", "haze"],
   ["cbSunShadows", "sunShadows"],
-  ["cbWaterRefl", "waterReflections"],
 ];
 /** The toolbar's choices reach EVERY pane: the windshield and the two
  *  side strips — one features object, fanned out. */
@@ -203,6 +229,31 @@ function applyFeatures(): void {
 }
 
 /** The hour reaches every pane too. */
+/** Brightness reaches every pane's HDR tone-map pass. */
+function applyBrightness(): void {
+  if (gpuWorld !== null) {
+    gpuWorld.setBrightness(RENDER_STATE.brightness);
+  }
+  for (const side of sideWorlds) {
+    side.setBrightness(RENDER_STATE.brightness);
+  }
+}
+
+/** The lens flare family reaches every pane's polar flare shader. */
+function flareModeOf(flare: LensFlare): number {
+  return flare === "panavision" ? 1 : flare === "michaelbay" ? 2 : 0;
+}
+
+function applyFlare(): void {
+  const mode = flareModeOf(RENDER_STATE.flare);
+  if (gpuWorld !== null) {
+    gpuWorld.setFlare(mode);
+  }
+  for (const side of sideWorlds) {
+    side.setFlare(mode);
+  }
+}
+
 function applyTimeOfDay(tod: TimeOfDay): void {
   if (gpuWorld !== null) {
     gpuWorld.setTimeOfDay(tod);
@@ -218,8 +269,20 @@ for (const [id, key] of FEATURE_CHECKS) {
     continue;
   }
   renderFeatures[key] = el.checked;
+  if (key === "sunShadows") {
+    groundRender.sunShadows = el.checked;
+  }
+  if (key === "glare") {
+    groundRender.glare = el.checked;
+  }
   el.addEventListener("change", () => {
     renderFeatures[key] = el.checked;
+    if (key === "sunShadows") {
+      groundRender.sunShadows = el.checked;
+    }
+    if (key === "glare") {
+      groundRender.glare = el.checked;
+    }
     applyFeatures();
   });
 }
@@ -259,6 +322,34 @@ for (const [id, key] of FEATURE_CHECKS) {
   if (el !== null) {
     el.addEventListener("change", () => {
       RENDER_STATE.flare = el.value as LensFlare;
+      applyFlare();
+    });
+  }
+}
+{
+  const el = els.brightness;
+  const out = document.getElementById("brightnessOut");
+  const wrap = el?.closest(".brightness-wrap") ?? null;
+  const sync = (): void => {
+    const db = Number(el?.value ?? 0.0);
+    RENDER_STATE.brightness = 10 ** (db / 20);
+    if (out !== null) {
+      out.textContent = `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+      out.style.setProperty(
+        "--pos", String((db + 40) / 60));
+    }
+    el?.setAttribute("aria-valuetext", `${db.toFixed(1)} dB`);
+  };
+  if (el !== null) {
+    sync();
+    const dragging = (on: boolean): void => {
+      wrap?.classList.toggle("dragging", on);
+    };
+    el.addEventListener("pointerdown", () => dragging(true));
+    window.addEventListener("pointerup", () => dragging(false));
+    el.addEventListener("input", () => {
+      sync();
+      applyBrightness();
     });
   }
 }
@@ -291,8 +382,16 @@ const state = {
    *  pans it and turns tracking OFF until the view is reset. */
   camera: { x: 0.0, y: 0.0, tracking: true },
   /** The school top-view zoom: metres spanned across the canvas. */
-  span: 260.0,
+  span: 520.0,
 };
+
+/** Attach the queued GPU engine to the pretrained brain whenever both
+ *  exist (the renderer device and the graduated Stage A brain). */
+function syncGpuPretrained(): void {
+  if (gpuTensorEngine !== null && state.pretrained !== null) {
+    state.pretrained.attachGpu(gpuTensorEngine);
+  }
+}
 
 // --- the active world ------------------------------------------------------------
 
@@ -347,7 +446,8 @@ function autoSelect(): void {
  *  wide as the panels need and no space is left under the controls. */
 /** The sidebar's explicit width once the grip has dragged it (null: the
  *  column sizes itself to its panels). */
-let sideWidth: number | null = null;
+let leftWidth: number | null = null;
+let mapWidth: number | null = null;
 
 function layoutSidebar(): void {
   const aside = els.cockpit;
@@ -377,13 +477,14 @@ function layoutSidebar(): void {
   // column, the pinned width wins and the panes fill it exactly.
   let viewH = Math.max(120.0, avail - used - gaps);
   let viewW = Math.round(viewH * 16 / 9);
-  if (sideWidth !== null) {
-    const pinned = Math.max(120.0, Math.round(sideWidth - padX));
-    if (pinned < viewW) {
-      viewW = pinned;
+  // the grid gives the cockpit the middle flexible track; fill it
+  const colW = Math.round(aside.clientWidth - padX);
+  if (colW > 0) {
+    if (colW < viewW) {
+      viewW = colW;
       viewH = Math.round(viewW * 9 / 16);
     } else {
-      viewW = pinned;                    // wide: the panes fill the void
+      viewW = colW;
     }
   }
   const thirds = gpuWorld !== null && gpuWorld.ready
@@ -402,19 +503,25 @@ function layoutSidebar(): void {
     centreW = wC;
     placeCanvas(els.worldCanvasL, 0, wL, viewH);
     placeCanvas(els.lightCanvasL, 0, wL, viewH);
+    placeCanvas(els.glareCanvasL, 0, wL, viewH);
     placeCanvas(els.worldCanvas, wL, wC, viewH);
     placeCanvas(els.lightCanvas, wL, wC, viewH);
     placeCanvas(els.cockpitCanvas, wL, wC, viewH);
+    placeCanvas(els.glareCanvas, wL, wC, viewH);
     placeCanvas(els.worldCanvasR, wL + wC, wR, viewH);
     placeCanvas(els.lightCanvasR, wL + wC, wR, viewH);
+    placeCanvas(els.glareCanvasR, wL + wC, wR, viewH);
   } else {
     hideCanvas(els.worldCanvasL);
     hideCanvas(els.worldCanvasR);
     hideCanvas(els.lightCanvasL);
     hideCanvas(els.lightCanvasR);
+    hideCanvas(els.glareCanvasL);
+    hideCanvas(els.glareCanvasR);
     placeCanvas(els.worldCanvas, 0, viewW, viewH);
     placeCanvas(els.lightCanvas, 0, viewW, viewH);
     placeCanvas(els.cockpitCanvas, 0, viewW, viewH);
+    placeCanvas(els.glareCanvas, 0, viewW, viewH);
   }
   // THE FLOATING CONTROLS: the console slab over the view's bottom —
   // WIDER than the centre pane (it reaches half-way across each side
@@ -656,7 +763,7 @@ function drawPanel(): void {
   const focal = viewW / 2.0 / Math.tan(FOV_HALF);
   drawCockpitView(els.cockpitCanvas, title, view, [], foot,
                   els.cockpitTitle, els.cockpitFoot, gpuWorld,
-                  els.lightCanvas, focal);
+                  els.lightCanvas, focal, els.glareCanvas);
   drawControlsView(els.controlsCanvas, view);
   const centreW = els.cockpitCanvas.clientWidth;
   const sideW = els.worldCanvasL !== null
@@ -664,9 +771,11 @@ function drawPanel(): void {
   const yawDeg = (Math.atan(centreW / (2.0 * focal))
                   + Math.atan(sideW / (2.0 * focal))) * 180.0 / Math.PI;
   drawSideViewport(els.worldCanvasL, els.lightCanvasL, view,
-                   sideWorlds[0] ?? null, -yawDeg, focal);
+                   sideWorlds[0] ?? null, -yawDeg, focal,
+                   els.glareCanvasL);
   drawSideViewport(els.worldCanvasR, els.lightCanvasR, view,
-                   sideWorlds[1] ?? null, yawDeg, focal);
+                   sideWorlds[1] ?? null, yawDeg, focal,
+                   els.glareCanvasR);
 }
 
 // --- narration + status ------------------------------------------------------------
@@ -726,7 +835,7 @@ const tabButtons =
 const AI_LOG_ROWS = 20;
 
 const tabs = {
-  active: "wiki" as "wiki" | "ai",
+  active: "ai" as "wiki" | "ai",
   wikiKey: "",
   /** Which AI the log belongs to (a new subject clears the log). */
   aiKey: "",
@@ -762,7 +871,8 @@ for (const button of tabButtons) {
  *  the drone the aircraft dropdown holds. */
 function aiSubject(): {
   view: TensorStateView | null;
-  subject: { aircraft: Aircraft; tick: number } | null;
+  subject: { aircraft: Aircraft; tick: number; missionName?: string;
+    phaseIndex?: number } | null;
   goalName: string;
   delta: HudDelta | null;
   key: string;
@@ -801,7 +911,8 @@ function aiSubject(): {
 /** Read-only Astra monitors, one per observed aircraft (kept small). */
 const astraMonitors = new Map<object, AstraMonitor>();
 function astraSnapshotFor(
-  subject: { aircraft: Aircraft; tick: number } | null,
+  subject: { aircraft: Aircraft; tick: number; missionName?: string;
+    phaseIndex?: number } | null,
 ): AstraSnapshot | null {
   if (subject === null) {
     return null;
@@ -817,7 +928,8 @@ function astraSnapshotFor(
       }
     }
   }
-  return monitor.update(subject.aircraft, subject.tick);
+  return monitor.update(subject.aircraft, subject.tick,
+    subject.missionName, subject.phaseIndex);
 }
 
 /** A class label split for display: the text, and the parenthetical
@@ -842,62 +954,148 @@ function esc(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+/** Wrap a highlighted token in the probability-highlight span. */
+function probHighlight(text: string): string {
+  return `<span class="prob-highlight">${esc(text)}</span>`;
+}
+
+/** Highlight the first (highest-probability) class on a summary line. */
+function highlightLine(line: string): string {
+  const colon = line.indexOf(": ");
+  if (colon >= 0) {
+    const prefix = esc(line.slice(0, colon + 2));
+    const parts = line.slice(colon + 2).split(" \u00b7 ");
+    const first = parts.shift() ?? "";
+    if (first.includes("%")) {
+      const match = /^(\S+)\s+(\d+%)$/.exec(first);
+      const rest = parts.length > 0
+        ? ` \u00b7 ${esc(parts.join(" \u00b7 "))}` : "";
+      if (match !== null) {
+        return `${prefix}${probHighlight(match[1])} ${esc(match[2])}${rest}`;
+      }
+      return `${prefix}${probHighlight(first)}${rest}`;
+    }
+  }
+  return esc(line);
+}
+
+/** Highlight a whole value after the first colon (fallback for non-% axes). */
+function highlightAfterColon(line: string): string {
+  const colon = line.indexOf(": ");
+  if (colon < 0) return probHighlight(line);
+  return `${esc(line.slice(0, colon + 2))}` +
+    `${probHighlight(line.slice(colon + 2))}`;
+}
+
+/** Highlight the token at a raw substring position. */
+function highlightToken(line: string, token: string): string {
+  const at = line.indexOf(token);
+  if (at < 0) return esc(line);
+  return `${esc(line.slice(0, at))}${probHighlight(token)}` +
+    `${esc(line.slice(at + token.length))}`;
+}
+
 /** One Astra tensor cell: tensor name, then each output axis's live
- *  dominant class / value (or explicit unknown). */
+ *  dominant class / value (or explicit unknown), with the highest
+ *  probability output highlighted. Every non-ignored tensor gets at
+ *  least one highlighted output. */
 function astraTensorCell(tensor: AstraTensorView): string {
-  const lines = tensor.lines.map((line) =>
-    `<div>${esc(line)}</div>`).join("");
+  const lines = tensor.lines;
+  const rendered: string[] = [];
+  const highlighted: boolean[] = [];
+  for (const line of lines) {
+    const html = highlightLine(line);
+    rendered.push(html);
+    highlighted.push(html !== esc(line));
+  }
+  if (tensor.id === "EnergyTensor") {
+    let maxIndex = -1;
+    let maxValue = -1;
+    lines.forEach((line, index) => {
+      const match = /(\d+)%$/.exec(line);
+      const value = match === null ? -1 : Number(match[1]);
+      if (value > maxValue) { maxValue = value; maxIndex = index; }
+    });
+    if (maxIndex >= 0) {
+      const line = lines[maxIndex]!;
+      const match = /^(\S+)\s+(\d+%)$/.exec(line);
+      rendered[maxIndex] = match === null ? probHighlight(line)
+        : `${probHighlight(match[1])} ${esc(match[2])}`;
+      highlighted[maxIndex] = true;
+    }
+  } else if (tensor.id === "MissionTensor") {
+    const index = lines.findIndex((line) => line.startsWith("mission:"));
+    if (index >= 0) {
+      rendered[index] = highlightAfterColon(lines[index]!);
+      highlighted[index] = true;
+    }
+  } else if (tensor.id === "IntuitionTensor") {
+    const index = lines.findIndex((line) => line.startsWith("urgency:"));
+    if (index >= 0) {
+      rendered[index] = highlightAfterColon(lines[index]!);
+      highlighted[index] = true;
+    }
+  } else if (tensor.id === "DeltaTensor") {
+    let maxIndex = -1;
+    let maxToken = "";
+    let maxValue = -1;
+    lines.forEach((line, index) => {
+      const match = /max\s+([0-9.]+)/.exec(line);
+      const value = match === null ? -1 : Number(match[1]);
+      if (value > maxValue) {
+        maxValue = value;
+        maxIndex = index;
+        maxToken = match?.[0] ?? "";
+      }
+    });
+    if (maxIndex >= 0 && maxToken !== "") {
+      rendered[maxIndex] = highlightToken(lines[maxIndex]!, maxToken);
+      highlighted[maxIndex] = true;
+    }
+  } else if (tensor.id === "ExecutionTensor") {
+    let bestLine = -1;
+    let bestToken = "";
+    let bestValue = -1;
+    lines.forEach((line, index) => {
+      for (const match of line.matchAll(/([XYRT])\s+(-?\d+(?:\.\d+)?)/g)) {
+        const value = Math.abs(Number(match[2]));
+        if (value > bestValue) {
+          bestValue = value;
+          bestLine = index;
+          bestToken = match[0];
+        }
+      }
+    });
+    if (bestLine >= 0 && bestToken !== "") {
+      rendered[bestLine] = highlightToken(lines[bestLine]!, bestToken);
+      highlighted[bestLine] = true;
+    }
+  }
+  if (lines.length > 0 && !highlighted.some(Boolean)) {
+    rendered[0] = highlightAfterColon(lines[0]!);
+  }
+  const html = rendered.map((line) => `<div>${line}</div>`).join("");
   return `<td title="${esc(tensor.shape)}">` +
     `<div class="cls">${esc(tensor.id)}</div>` +
-    `<div class="dom">${lines}</div></td>`;
+    `<div class="dom">${html}</div></td>`;
 }
 
-/** The arbitration + learning cell: selected source, reason, agreement,
- *  hazard proposal and shadow-learning progress. */
-function astraArbiterCell(snapshot: AstraSnapshot): string {
-  const decision = snapshot.decision;
-  const hazard = `hazard: ${snapshot.intuition.hazardClass}`
-    + ` (${snapshot.intuition.severity})`
-    + (snapshot.intuition.recoveryProfile !== null
-      ? ` \u00b7 profile: ${snapshot.intuition.recoveryProfile}` : "");
-  const learning = `learning: ${snapshot.learning.mode}`
-    + ` \u00b7 proposed ${snapshot.learning.proposed}`
-    + ` \u00b7 weights ${snapshot.learning.weights}`
-    + (snapshot.learning.lastModulator !== null
-      ? ` \u00b7 mod ${snapshot.learning.lastModulator.toFixed(2)}` : "");
-  const constraints = decision.constraints.length > 0
-    ? `<div class="dom">constraints: ${esc(decision.constraints.join(", "))}</div>`
-    : "";
-  return `<td><div class="cls">${esc(decision.source)} \u00b7 `
-    + `${esc(decision.mode)}</div>`
-    + `<div class="dom">${esc(decision.reason)} \u00b7 agreement `
-    + `${esc(decision.agreement)}</div>`
-    + `<div class="dom">${esc(hazard)}</div>`
-    + `<div class="dom">${esc(learning)}</div>` + constraints + `</td>`;
-}
-
-/** The log's header: tick, arbiter/learning, then EVERY Astra tensor. */
+/** The log's header: tick, then every unified tensor. */
 const AI_TABLE_HEAD =
-  "<thead><tr><th>tick</th><th>arbiter / learning</th>" +
-  "<th>MissionTensor</th><th>IntuitionTensor</th><th>LocationTensor</th>" +
-  "<th>FlightTensor</th><th>EnergyTensor</th><th>ControlsTensor</th>" +
-  "<th>ManeuverTensor</th><th>ServoTensor</th>" +
-  "<th>ActuatorFeedbackTensor</th><th>ErrorTensor</th></tr></thead>";
+  "<thead><tr><th>tick</th>" +
+  UNIFIED_TENSOR_IDS.map((id) => `<th>${id}</th>`).join("") +
+  "</tr></thead>";
 
-/** One log row for one decision window of the Astra monitor. */
+/** One log row for one decision window of the unified monitor. */
 function astraRowCells(snapshot: AstraSnapshot): string {
-  return astraArbiterCell(snapshot)
-    + snapshot.tensors.map(astraTensorCell).join("");
+  return snapshot.tensors.map(astraTensorCell).join("");
 }
 
 /** The row's identity: qualitative state only (labels, not drifting
  *  shares), so a held state collapses into one row. */
 function astraRowKey(snapshot: AstraSnapshot): string {
-  const decision = snapshot.decision;
-  return `${decision.source}|${decision.mode}|${decision.reason}|`
-    + `${decision.agreement}|${decision.recoveryProfile ?? ""}|`
-    + snapshot.tensors.map((tensor) =>
-      `${tensor.id}:${tensor.lines.join(";")}`).join("|");
+  return snapshot.tensors.map((tensor) =>
+    `${tensor.id}:${tensor.lines.join(";")}`).join("|");
 }
 
 /** The tick cell: the current tick, and — once the row has spanned more
@@ -963,9 +1161,11 @@ function renderTabs(): void {
     }
   }
   // The chart is a separate panel above the table, so the log's keyed
-  // innerHTML update never destroys its canvas or its 20 ms history.
+  // innerHTML update never destroys its canvas or its 10 ms history.
   const trace = state.scenario === WAVES_SCENARIO
     ? null : state.school?.controlTrace ?? null;
+  els.leftPanel.hidden = trace === null;
+  els.leftGrip.hidden = trace === null;
   els.aiControlPanel.hidden = trace === null;
   if (trace !== null) {
     drawControlCharts(els.aiControlsChart, trace);
@@ -1121,7 +1321,7 @@ function startUntrainedWorld(): void {
   state.school = new FlightSchoolShow(curriculum, new ServoPolicy());
   populateScenarioDropdown([...curriculum.lessons.keys()]);
   els.boot.classList.add("hidden");
-  setScenario(els.scenario.value || "takeoff");
+  setScenario(els.scenario.value || DEFAULT_SCENARIO);
   if (!frameRunning) {
     frameRunning = true;
     requestAnimationFrame((ts) => {
@@ -1166,6 +1366,7 @@ function populateScenarioDropdown(lessons: readonly string[]): void {
     `<option value="${name}">Lesson ${i + 1}: ${lessonTitleOf(name)}</option>`);
   options.push(`<option value="${WAVES_SCENARIO}">Scenario 1: Drone Attack</option>`);
   els.scenario.innerHTML = options.join("");
+  els.scenario.value = DEFAULT_SCENARIO;
 }
 
 // --- controls -------------------------------------------------------------------------
@@ -1293,15 +1494,11 @@ els.zoomIn.addEventListener("click", () => {
 //     than 10% reopens it, tracking the pointer from its own floor.
 const BOTTOM_HIDE = 0.10;
 const BOTTOM_MAX = 0.85;
-const SIDE_HIDE = 0.10;
 const REOPEN = 0.10;
 const GRIP_PX = 7.0;          // the grip's own track, px
 
 let bottomFrac = 0.30;       // the bottom panel's height, of the stage
 let bottomHidden = false;
-let sideHidden = false;
-let sideLastW = 0;           // the last width the sidebar showed
-let mapHidden = false;
 
 /** The stage's height: the app below the toolbar (the grips' tracks
  *  themselves are excluded — they sit between the regions). */
@@ -1321,20 +1518,24 @@ function layoutBottom(): void {
   }
 }
 
-/** Apply the sidebar's width law to the DOM. */
-function applySide(): void {
-  els.app.classList.toggle("map-hidden", mapHidden);
-  els.cockpit.classList.toggle("collapsed", sideHidden);
-  if (sideWidth !== null) {
-    const px = sideHidden ? 0 : Math.max(0, Math.round(sideWidth));
-    els.cockpit.style.width = `${px}px`;
+/** Apply the two outer panel widths to the grid tracks. */
+function applyPanelWidths(): void {
+  if (mapWidth !== null) {
+    els.app.style.setProperty("--map-w", `${Math.round(mapWidth)}px`);
+  } else {
+    els.app.style.removeProperty("--map-w");
+  }
+  if (leftWidth !== null) {
+    els.app.style.setProperty("--plots-w", `${Math.round(leftWidth)}px`);
+  } else {
+    els.app.style.removeProperty("--plots-w");
   }
   layoutSidebar();
 }
 
 /** Wire one grip: pointer-captured drags call back with (delta, start),
  *  where delta is the drag distance in the grip's GROW direction
- *  (up for the bottom panel, left for the sidebar). */
+ *  (up for the bottom panel). */
 function gripDrag<T>(grip: HTMLElement, axis: "x" | "y",
                      startState: () => T,
                      onMove: (delta: number, start: T) => void): void {
@@ -1370,77 +1571,51 @@ gripDrag(els.bottomGrip, "y",
     layoutBottom();
   });
 
+// gripDrag's x delta is positive for a LEFTWARD drag.
+// The map panel lives on the LEFT of its grip: dragging right (dx < 0)
+// grows it.
 gripDrag(els.sideGrip, "x",
-  () => ({
-    hidden: sideHidden,
-    mapHidden,
-    w: sideWidth ?? els.cockpit.offsetWidth,
-    last: sideLastW > 0 ? sideLastW : els.cockpit.offsetWidth,
-  }),
+  () => ({ w: mapWidth ?? els.stage.offsetWidth }),
   (dx, start): void => {
     const sw = window.innerWidth;
-    if (start.mapHidden) {
-      // the map is hidden: a rightward pull of more than REOPEN
-      // reopens it, tracking the pointer — the map opens exactly as
-      // wide as the pull past the threshold, but never past the
-      // sidebar's own 10% floor (the mirror of the sidebar's law)
-      const pull = -dx;
-      if (pull > sw * REOPEN) {
-        const mapW = Math.min(
-          Math.max(pull - sw * REOPEN, sw * SIDE_HIDE),
-          (sw - GRIP_PX) - sw * SIDE_HIDE);
-        mapHidden = false;
-        sideHidden = false;
-        sideWidth = (sw - GRIP_PX) - mapW;
-        sideLastW = sideWidth;
-      }
-      applySide();
-      return;
-    }
-    // from hidden the pull must cross REOPEN first; from visible the
-    // width just follows the pointer
-    const cand = start.hidden
-      ? dx <= sw * REOPEN ? 0.0 : start.last + (dx - sw * REOPEN)
-      : start.w + dx;
-    if (cand >= sw * SIDE_HIDE) {
-      sideHidden = false;
-      // THE MAP'S LAW: the sidebar may grow until the map itself
-      // would fall under 10% of the screen — there the map SNAPS
-      // away (like the bottom panel at its own floor) and the
-      // sidebar takes the whole width
-      const mapFloor = (sw - GRIP_PX) - sw * SIDE_HIDE;
-      if (cand > mapFloor) {
-        mapHidden = true;
-        sideWidth = sw - GRIP_PX;
-      } else {
-        mapHidden = false;
-        sideWidth = Math.min(cand, mapFloor);
-      }
-      sideLastW = sideWidth;
-    } else {
-      sideHidden = true;                        // under 10%: it hides
-      mapHidden = false;
-    }
-    applySide();
+    const plotsW = leftWidth ?? els.leftPanel.offsetWidth;
+    const maxW = Math.max(120, sw - plotsW - 2 * GRIP_PX - 180);
+    mapWidth = Math.max(120, Math.min(maxW, start.w - dx));
+    applyPanelWidths();
+  });
+
+// The plots panel lives on the RIGHT of its grip: dragging left (dx > 0)
+// grows it.
+gripDrag(els.leftGrip, "x",
+  () => ({ w: leftWidth ?? els.leftPanel.offsetWidth }),
+  (dx, start): void => {
+    const sw = window.innerWidth;
+    const mapW = mapWidth ?? els.stage.offsetWidth;
+    const maxW = Math.max(120, sw - mapW - 2 * GRIP_PX - 180);
+    leftWidth = Math.max(120, Math.min(maxW, start.w + dx));
+    applyPanelWidths();
   });
 
 layoutBottom();   // the initial 30%
 els.zoomReset.addEventListener("click", () => {
-  state.span = 260.0;
+  state.span = 520.0;
   state.camera.tracking = true;   // the view returns to the action
 });
 window.addEventListener("resize", () => {
   // the window changed: the panels re-fit, the grips' fractions re-apply
-  layoutSidebar();
-  layoutBottom();
-  if (sideWidth !== null) {
-    // the map law re-derives: the sidebar may own the whole width
-    const sw = window.innerWidth;
-    const mapFloor = (sw - GRIP_PX) - sw * SIDE_HIDE;
-    sideWidth = Math.min(sideWidth, sw - GRIP_PX);
-    mapHidden = sideWidth > mapFloor;
-    applySide();
+  const sw = window.innerWidth;
+  if (leftWidth !== null) {
+    const mapW = mapWidth ?? els.stage.offsetWidth;
+    const maxW = Math.max(120, sw - mapW - 2 * GRIP_PX - 180);
+    leftWidth = Math.max(120, Math.min(maxW, leftWidth));
   }
+  if (mapWidth !== null) {
+    const plotsW = leftWidth ?? els.leftPanel.offsetWidth;
+    const maxW = Math.max(120, sw - plotsW - 2 * GRIP_PX - 180);
+    mapWidth = Math.max(120, Math.min(maxW, mapWidth));
+  }
+  applyPanelWidths();
+  layoutBottom();
 });
 window.addEventListener("keydown", (event) => {
   if (event.code === "Space") {
@@ -1463,6 +1638,66 @@ async function fetchJson(url: string): Promise<any> {
   return response.json();
 }
 
+/** Map old boot training rows into the unified tensor rows shown in the
+ *  pretrain dialog details table. */
+function unifiedBootRows(progress: {
+  rows: readonly BootPretrainRow[];
+  fraction: number;
+  done: boolean;
+}): BootPretrainRow[] {
+  const oldTensors = progress.rows.filter((row) => row.kind === "tensor");
+  const lessons = progress.rows.filter((row) => row.kind === "lesson");
+  const average = (rows: readonly BootPretrainRow[]): number | null => {
+    const values = rows.map((row) => row.accuracy)
+      .filter((value): value is number => value !== null);
+    return values.length === 0 ? null
+      : values.reduce((sum, value) => sum + value, 0) / values.length;
+  };
+  const tensorAccuracy = average(oldTensors) ?? progress.fraction;
+  const lessonAccuracy = average(lessons) ?? progress.fraction;
+  const maxOf = (rows: readonly BootPretrainRow[], key: "iteration" | "target" | "sample" | "samples"): number =>
+    rows.reduce((max, row) => Math.max(max, row[key]), 0);
+  const inputIds = new Set([
+    "FlightTensor", "LocationTensor", "EnergyTensor", "ControlsTensor",
+    "DeltaTensor",
+  ]);
+  const unifiedRows: BootPretrainRow[] = UNIFIED_TENSOR_SPECS.map((spec) => {
+    const input = inputIds.has(spec.id);
+    const source = input ? oldTensors : lessons;
+    return {
+      group: 0,
+      groupLabel: "UNIFIED TENSORS",
+      kind: "tensor",
+      label: spec.id,
+      detail: `${spec.role} · rank ${spec.rank} · shape ${spec.dims}`,
+      iteration: maxOf(source, "iteration"),
+      target: input ? maxOf(oldTensors, "target") : Math.max(1, maxOf(lessons, "target")),
+      sample: maxOf(source, "sample"),
+      samples: maxOf(source, "samples"),
+      accuracy: input ? tensorAccuracy : lessonAccuracy,
+      status: progress.done ? "done" : "training",
+    };
+  });
+  return [...unifiedRows, ...lessons];
+}
+
+/** Unified cube activity from the boot progress rows. */
+function unifiedBootActivity(progress: {
+  rows: readonly BootPretrainRow[];
+  fraction: number;
+}): Record<string, number> {
+  const rows = unifiedBootRows({
+    rows: progress.rows, fraction: progress.fraction, done: false,
+  });
+  const activity: Record<string, number> = {};
+  for (const spec of UNIFIED_TENSOR_SPECS) {
+    const row = rows.find((candidate) => candidate.label === spec.id);
+    activity[spec.id] = row?.accuracy ?? progress.fraction;
+  }
+  return activity;
+}
+
+
 /** The boot details' Stage A table — one row per backprop task: the
  *  tensor/task, the live epoch count and validation accuracy. Rendered
  *  as a real table (the dialog's own briefing sheet). */
@@ -1479,9 +1714,11 @@ function renderBootTable(rows: readonly BootPretrainRow[]): void {
     const output = row.kind === "tensor" ? "perception tensor"
       : "control + perception";
     const samples = row.samples > 0 ? row.samples : "\u2013";
+    const detail = row.detail === undefined || row.detail === ""
+      ? "" : `<div class="dom">${row.detail}</div>`;
     return separator + `<tr class="${row.status} ${row.kind}">` +
-      `<td>${row.label}</td>` +
-      `<td>${row.iteration} / ${row.target}</td>` +
+      `<td>${row.label}${detail}</td>` +
+      `<td>${row.iteration}</td>` +
       `<td title="current training sample / total samples">` +
       `${row.sample} / ${samples}</td>` +
       `<td title="accuracy at the ${output} output">${accuracy}</td>` +
@@ -1532,12 +1769,7 @@ async function bootTraining(): Promise<void> {
   els.bootLog.textContent =
     "skynerd genesis \u2014 Stage A supervised pretraining (backprop)\n";
   els.bootFill.style.width = "0%";
-  const workerFactory = typeof SharedArrayBuffer === "undefined"
-    ? undefined
-    : (_url: string): BootWorkerHandle =>
-      new Worker(new URL("./boot-group-worker.js", import.meta.url),
-        { type: "module" }) as unknown as BootWorkerHandle;
-  const trainer = new BootPretrainer(undefined, workerFactory);
+  const trainer = new UnifiedBootPretrainer();
   const iterationsParam =
     new URLSearchParams(location.search).get("pretrain_iterations");
   const parsedIterations = iterationsParam === null
@@ -1558,19 +1790,18 @@ async function bootTraining(): Promise<void> {
     // the cubes rotate and the synapses pulse while the tensors fill.
     await new Promise((resolve) => setTimeout(resolve, 0));
     const progress = await trainer.runChunk(14.0);
-    renderBootTable(progress.rows);
+    renderBootTable(unifiedBootRows(progress));
     els.bootFill.style.width = `${(progress.fraction * 100.0).toFixed(1)}%`;
     const accuracyLabel = `TOTAL ACCURACY `
       + `${(progress.totalAccuracy * 100.0).toFixed(1)}%`;
     els.bootFill.parentElement!.setAttribute("title", accuracyLabel);
     els.bootFill.parentElement!.setAttribute("aria-label", accuracyLabel);
-    // The ten cubes fill from a persistent activity EMA, as in the
-    // original classroom — now driven by the backprop classifiers'
-    // live validation accuracy.
-    for (const tensorId of Object.keys(progress.activity)) {
+    // The unified tensor cubes fill from the live training progress.
+    const unifiedActivity = unifiedBootActivity(progress);
+    for (const tensorId of UNIFIED_TENSOR_IDS) {
       const previous = bootActivity[tensorId] ?? 0.0;
       bootActivity[tensorId] = previous
-        + 0.05 * (progress.activity[tensorId] - previous);
+        + 0.05 * (unifiedActivity[tensorId] - previous);
     }
     drawBrainView(els.bootBrain, (performance.now() - t0) / 1000.0,
                   bootActivity);
@@ -1585,6 +1816,7 @@ async function bootTraining(): Promise<void> {
   // legacy flight stack starts from its deterministic priors and
   // adapts online during flight (Stage B Hebbian).
   state.pretrained = trainer.graduate();
+  syncGpuPretrained();
   const brain = new ServoPolicy();
   brain.installPriors(0, new NumpyPcg64(RNG0_STATE, RNG0_INC));
   state.brain = brain;
@@ -1592,7 +1824,7 @@ async function bootTraining(): Promise<void> {
   state.school = new FlightSchoolShow(trainer.school, brain);
   populateScenarioDropdown([...trainer.school.lessons.keys()]);
   els.boot.classList.add("hidden");
-  setScenario(els.scenario.value || "takeoff");
+  setScenario(els.scenario.value || DEFAULT_SCENARIO);
   if (!frameRunning) {
     frameRunning = true;
     requestAnimationFrame((ts) => {
@@ -1603,6 +1835,7 @@ async function bootTraining(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  await preloadLessonWeights();
   const rngRef = await fetchJson("/reference/rng-ref.json");
   // The waves' master dice: the reference seed stream (seed 42).
   const seed42 = rngRef.seeds.find((s: { seed: number }) => s.seed === 42);

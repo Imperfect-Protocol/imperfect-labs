@@ -15,8 +15,8 @@ import { FlightInstruments } from "../learning/instruments.js";
 import { DEFAULT_PROFILE, type AircraftProfile }
   from "../brain/config/profile.js";
 import {
-  FEATURE_CHANNELS, buildDataset, splitByEpisode, MlpClassifier,
-  type Dataset, type LabelledSample, type MlpWeightViews,
+  FEATURE_CHANNELS, TASK_LABELS, buildDataset, splitByEpisode,
+  MlpClassifier, type Dataset, type LabelledSample, type MlpWeightViews,
   type PretrainTask,
 } from "../brain/learning/pretraining.js";
 import { HybridMlpRegressor, ResidualMlpRegressor }
@@ -26,12 +26,23 @@ import { PatternPolicy, type PatternTrainEntry }
 import { type ClassificationReport }
   from "../brain/evaluation/metrics.js";
 import { SharedBrainWeights } from "../brain/learning/shared-weights.js";
+import { hashStable } from "../brain/core/hash.js";
+import {
+  DEFAULT_TENSOR_MAP, tensorShapeText, type TensorMap,
+} from "../brain/tensors/tensor-map.js";
+import {
+  getTrainedLessonWeights, type LessonWeightsCheckpoint,
+} from "./weights-store.js";
 import { PRETRAIN_GROUPS } from "./boot-groups.js";
 import {
-  buildLessonDataset, CONTROL_LABELS, normalizedControls, PERCEPTION_LABELS,
-  SECONDARY_PERCEPTION_COUNT, SERVO_CHANNELS, type LessonDataset,
-  type LessonSample,
+  buildLessonDataset, CONTROL_LABELS, DYNAMICS_DELTA_TERMS,
+  dynamicsControlGradient, dynamicsFeaturesFor, normalizedControls,
+  normalizedRawControls, patternFeatureCount, PERCEPTION_LABELS,
+  SECONDARY_PERCEPTION_COUNT,
+  SERVO_CHANNELS, type LessonDataset, type LessonSample,
 } from "./lesson-samples.js";
+import { buildTensorMapTrainingSet }
+  from "./tensor-map-training.js";
 
 /** No cap: record from spawn until the instructor's flight ends. */
 export const FULL_LESSON_TICKS = Number.MAX_SAFE_INTEGER;
@@ -59,6 +70,11 @@ export interface BootPretrainOptions {
   readonly hebbianRate?: number;
   readonly seedBase?: number;
   readonly profile?: AircraftProfile;
+  /** Loaded tensor-map configuration (defaults to the JSON map). */
+  readonly tensorMap?: TensorMap;
+  /** Preloaded trained weights from `weights/` per lesson. */
+  readonly lessonInitialWeights?:
+    Readonly<Record<string, LessonWeightsCheckpoint | null>> | null;
 }
 
 export type BootRowStatus = "training" | "idle" | "done";
@@ -75,6 +91,8 @@ export interface BootPretrainRow {
   readonly samples: number;
   readonly accuracy: number | null;
   readonly status: BootRowStatus;
+  /** Optional tensor-map detail (role / rank / dimensions). */
+  readonly detail?: string;
 }
 
 /** Continuous lesson metrics; accuracy is derived from the weighted error. */
@@ -147,21 +165,56 @@ export interface TaskSpec {
 }
 
 export const TASKS: readonly TaskSpec[] = [
-  { task: "PitchClass", tensorId: "FlightTensor", axisId: "PitchClass",
-    label: "FlightTensor · PitchClass" },
-  { task: "BankClass", tensorId: "FlightTensor", axisId: "BankClass",
-    label: "FlightTensor · BankClass" },
-  { task: "AltitudeBand", tensorId: "LocationTensor", axisId: "AltitudeBand",
-    label: "LocationTensor · AltitudeBand" },
-  { task: "StallMargin", tensorId: "EnergyTensor", axisId: "StallMargin",
-    label: "EnergyTensor · StallMargin" },
+  { task: "PitchClass", tensorId: "InstrumentTensor", axisId: "PitchClass",
+    label: "InstrumentTensor · PitchClass" },
+  { task: "BankClass", tensorId: "InstrumentTensor", axisId: "BankClass",
+    label: "InstrumentTensor · BankClass" },
+  { task: "AltitudeBand", tensorId: "InstrumentTensor",
+    axisId: "AltitudeBand",
+    label: "InstrumentTensor · AltitudeBand" },
+  { task: "StallMargin", tensorId: "InstrumentTensor",
+    axisId: "StallMargin",
+    label: "InstrumentTensor · StallMargin" },
+  { task: "TactileClass", tensorId: "TactileTensor", axisId: "TactileClass",
+    label: "TactileTensor · TactileClass" },
+  { task: "GoalClass", tensorId: "GoalTensor", axisId: "GoalClass",
+    label: "GoalTensor · GoalClass" },
+  { task: "PhaseClass", tensorId: "PhaseTensor", axisId: "PhaseClass",
+    label: "PhaseTensor · PhaseClass" },
 ];
 
-export const ALL_TENSORS = [
-  "MissionTensor", "IntuitionTensor", "LocationTensor", "FlightTensor",
-  "EnergyTensor", "ControlsTensor", "ManeuverTensor", "ServoTensor",
-  "ActuatorFeedbackTensor", "ErrorTensor",
-] as const;
+export function taskInputSize(task: PretrainTask, map: TensorMap): number {
+  if (task === "TactileClass") {
+    return map.inputs.tactile.length;
+  }
+  if (task === "GoalClass") {
+    return map.inputs.goal.length;
+  }
+  if (task === "PhaseClass") {
+    return patternFeatureCount(map);
+  }
+  return FEATURE_CHANNELS.length;
+}
+
+export function taskOutputSize(task: PretrainTask): number {
+  return TASK_LABELS[task].length;
+}
+
+export const ALL_TENSORS: readonly string[] =
+  DEFAULT_TENSOR_MAP.config.tensors.map((tensor) => tensor.id);
+
+export function tensorIdsOf(map: TensorMap): readonly string[] {
+  return map.config.tensors.map((tensor) => tensor.id);
+}
+
+export function tensorDetailOf(map: TensorMap, tensorId: string): string {
+  const tensor = map.tensors[tensorId];
+  if (tensor === undefined) {
+    return "";
+  }
+  return `${tensor.spec.role} · rank ${tensor.spec.rank} · `
+    + `shape ${tensorShapeText(tensor.axisSizes)}`;
+}
 
 export function lessonTitle(name: string): string {
   const spaced = name.replace(/_/g, " ");
@@ -210,6 +263,9 @@ export function defaultOptions(
     hebbianRate: options.hebbianRate ?? 0.001,
     seedBase: options.seedBase ?? 5000,
     profile: options.profile ?? DEFAULT_PROFILE,
+    tensorMap: options.tensorMap ?? DEFAULT_TENSOR_MAP,
+    lessonInitialWeights: options.lessonInitialWeights !== undefined
+      ? options.lessonInitialWeights : getTrainedLessonWeights(),
   };
 }
 
@@ -220,36 +276,82 @@ export function makeSchool(): FlightSchool {
 export function buildTensorRunners(
   options: Required<BootPretrainOptions>, shared: SharedBrainWeights,
   initialize: boolean): readonly RunningTask[] {
+  const mapSet = buildTensorMapTrainingSet(options.tensorMap, {
+    lessons: ["takeoff"], ticks: options.lessonTicks,
+  });
+  const mapTasks = new Map(mapSet.tasks.map((task) => [task.task, task]));
   return TASKS.map((spec, index) => {
-    const dataset: Dataset = buildDataset({
-      task: spec.task,
-      episodes: options.episodes,
-      ticksPerEpisode: options.ticksPerEpisode,
-      seedBase: options.seedBase + index * 1000,
-    }, options.profile);
-    const trainEpisodes = Math.max(1, options.episodes - 2);
-    const split = splitByEpisode(dataset, trainEpisodes, 1);
+    let train: LabelledSample[];
+    let validation: LabelledSample[];
+    let test: LabelledSample[];
+    let labels: readonly string[];
+    let datasetVersion = "";
+    let labelVersion = "";
+    let profileVersion = options.profile.version;
+    if (spec.task === "TactileClass" || spec.task === "GoalClass"
+        || spec.task === "PhaseClass") {
+      const source = mapTasks.get(spec.task)!;
+      labels = source.labels;
+      const samples = source.samples.map((sample) => ({
+        episode: sample.episode,
+        features: [...sample.features],
+        label: sample.label,
+      }));
+      const count = samples.length;
+      const trainEnd = Math.max(1, Math.min(count,
+        Math.floor(count * 0.8)));
+      const valEnd = Math.max(trainEnd, Math.min(count,
+        Math.floor(count * 0.9)));
+      train = samples.slice(0, trainEnd);
+      validation = samples.slice(trainEnd, valEnd);
+      test = samples.slice(valEnd);
+      if (validation.length === 0) {
+        validation = train;
+      }
+      if (test.length === 0) {
+        test = validation;
+      }
+      datasetVersion = `${options.tensorMap.version}:${spec.task}:lesson-demo`;
+      labelVersion = `${spec.task}-teacher-v1`;
+    } else {
+      const dataset: Dataset = buildDataset({
+        task: spec.task,
+        episodes: options.episodes,
+        ticksPerEpisode: options.ticksPerEpisode,
+        seedBase: options.seedBase + index * 1000,
+      }, options.profile);
+      labels = dataset.labels;
+      const trainEpisodes = Math.max(1, options.episodes - 2);
+      const split = splitByEpisode(dataset, trainEpisodes, 1);
+      train = split.train;
+      validation = split.validation;
+      test = split.test.length > 0 ? split.test : split.validation;
+      datasetVersion = dataset.version;
+      labelVersion = dataset.labelVersion;
+      profileVersion = dataset.profileVersion;
+    }
+    const inputSize = taskInputSize(spec.task, options.tensorMap);
     const views: MlpWeightViews = shared.view(index, {
-      inputSize: FEATURE_CHANNELS.length,
+      inputSize,
       hiddenSize: options.hiddenSize,
-      outputSize: dataset.labels.length,
+      outputSize: labels.length,
     });
     return {
       spec,
-      train: split.train,
-      validation: split.validation,
-      test: split.test.length > 0 ? split.test : split.validation,
-      model: new MlpClassifier(FEATURE_CHANNELS.length,
-        options.hiddenSize, dataset.labels, {
-          datasetVersion: dataset.version,
-          labelVersion: dataset.labelVersion,
-          profileVersion: dataset.profileVersion,
+      train,
+      validation,
+      test,
+      model: new MlpClassifier(inputSize,
+        options.hiddenSize, labels, {
+          datasetVersion,
+          labelVersion,
+          profileVersion,
           modelVersion: `mlp-${spec.task.toLowerCase()}-v1`,
         }, options.seedBase + index * 17, views, initialize),
       epoch: 0,
       validationAccuracy: 0.0,
       currentSample: 0,
-      totalSamples: split.train.length,
+      totalSamples: train.length,
     };
   });
 }
@@ -280,12 +382,28 @@ export function buildLessonHead(
   school: FlightSchool, name: string,
   runners: readonly RunningTask[],
   options: Required<BootPretrainOptions>): LessonHead {
-  const dataset = buildLessonDataset(school, name, options.lessonTicks);
+  const dataset = buildLessonDataset(school, name, options.lessonTicks,
+    options.tensorMap);
   const patternSize = dataset.samples[0]?.pattern.length ?? 0;
   const policy = new PatternPolicy(patternSize,
     SERVO_CHANNELS, ELEMENT_VOCABULARY.length, options.seedBase + 31);
+  const initial = options.lessonInitialWeights?.[name] ?? null;
+  if (initial !== null
+      && initial.version === "pattern-policy/1"
+      && initial.snapshot.version === "pattern-policy/1"
+      && initial.snapshot.inputSize === patternSize
+      && initial.snapshot.outputSize === SERVO_CHANNELS
+      && initial.snapshot.elementCount === ELEMENT_VOCABULARY.length
+      && (initial.featureCount === undefined
+        || initial.featureCount === patternSize)
+      && (initial.mapHash === undefined
+        || initial.mapHash === hashStable(options.tensorMap.config))) {
+    // Preloaded from weights/<lesson>-pattern-policy.csv; the lesson pass
+    // below continues training on top of these weights.
+    policy.restore(initial.snapshot);
+  }
   const dynamics = new ResidualMlpRegressor(new HybridMlpRegressor(
-    PERCEPTION_LABELS.length + SERVO_CHANNELS, options.hiddenSize,
+    DYNAMICS_DELTA_TERMS.length, options.hiddenSize,
     PERCEPTION_LABELS.length, options.seedBase + 37, undefined, true, false, true));
   return {
     dataset, policy, dynamics, evaluation: null,
@@ -308,6 +426,24 @@ export function lessonPolicyFeatures(
   return [...sample.pattern];
 }
 
+/** One rate-limited force-servo step from the previous applied levers
+ *  toward the policy's raw target, in normalized [-1, 1] control space. */
+export function servoStepNormalized(
+  previous: ArrayLike<number>, rawTarget: ArrayLike<number>,
+  map: TensorMap = DEFAULT_TENSOR_MAP, dt: number = 0.01): number[] {
+  return map.outputs.map((output, channel) => {
+    const [low, high] = output.limit;
+    const rate = output.channel === "throttle"
+      ? map.actuator.maxThrottleRatePerS
+      : map.actuator.maxSurfaceRateRadS;
+    const maxDelta = rate * dt * 2 / (high - low);
+    const current = Math.max(-1, Math.min(1, previous[channel] ?? 0));
+    const desired = Math.max(-1, Math.min(1, rawTarget[channel] ?? 0));
+    const delta = Math.max(-maxDelta, Math.min(maxDelta, desired - current));
+    return Math.max(-1, Math.min(1, current + delta));
+  });
+}
+
 function clampAccuracy(error: number): number {
   return Math.max(0.0, Math.min(1.0, 1.0 - Math.sqrt(Math.max(0.0, error))));
 }
@@ -318,17 +454,27 @@ export function evaluateLesson(
   options: Required<BootPretrainOptions>): LessonEvaluation {
   let controlSquared = 0.0;
   let perceptionSquared = 0.0;
-  for (const sample of entry.dataset.samples) {
-    const predictedControls = entry.policy.predict(
+  const samples = entry.dataset.samples;
+  let aiApplied = normalizedControls(
+    samples[0]?.previousControls ?? [], options.tensorMap);
+  for (const sample of samples) {
+    const predictedRaw = entry.policy.predict(
       lessonPolicyFeatures(runners, sample), sample.elementId);
-    const targetControls = normalizedControls(sample.controls);
+    const predictedControls = servoStepNormalized(aiApplied, predictedRaw,
+      options.tensorMap);
+    aiApplied = predictedControls;
+    const targetControls = normalizedControls(sample.controls,
+      options.tensorMap);
     for (let channel = 0; channel < SERVO_CHANNELS; channel++) {
       const error = predictedControls[channel] - targetControls[channel];
       controlSquared += error * error;
     }
-    const predictedNext = entry.dynamics.predict([
-      ...sample.perception, ...predictedControls,
-    ], sample.perception);
+    const predictedNext = entry.dynamics.predict(
+      dynamicsFeaturesFor(sample.perception, predictedControls,
+        sample.previousPerception,
+        normalizedControls(sample.previousControls, options.tensorMap),
+        sample.goals, sample.previousGoals, options.tensorMap),
+      sample.perception);
     for (let index = 0; index < SECONDARY_PERCEPTION_COUNT; index++) {
       const error = predictedNext[index] - sample.nextPerception[index];
       perceptionSquared += error * error;
@@ -383,21 +529,32 @@ function channelToleranceEvaluation(label: string, errors: readonly number[],
  */
 export function evaluateLessonE2E(
   entry: LessonHead, runners: readonly RunningTask[], lesson: string,
+  options: Required<BootPretrainOptions> = defaultOptions({}),
 ): LessonE2EReport {
   const controlErrors = CONTROL_LABELS.map(() => [] as number[]);
   const instrumentErrors = PERCEPTION_LABELS.slice(0,
     SECONDARY_PERCEPTION_COUNT).map(() => [] as number[]);
-  for (const sample of entry.dataset.samples) {
-    const predictedControls = entry.policy.predict(
+  const samples = entry.dataset.samples;
+  let aiApplied = normalizedControls(
+    samples[0]?.previousControls ?? [], options.tensorMap);
+  for (const sample of samples) {
+    const predictedRaw = entry.policy.predict(
       lessonPolicyFeatures(runners, sample), sample.elementId);
-    const targetControls = normalizedControls(sample.controls);
+    const predictedControls = servoStepNormalized(aiApplied, predictedRaw,
+      options.tensorMap);
+    aiApplied = predictedControls;
+    const targetControls = normalizedControls(sample.controls,
+      options.tensorMap);
     for (let channel = 0; channel < SERVO_CHANNELS; channel++) {
       controlErrors[channel].push(Math.abs(predictedControls[channel]
         - targetControls[channel]) / 2.0);
     }
-    const predictedNext = entry.dynamics.predict([
-      ...sample.perception, ...predictedControls,
-    ], sample.perception);
+    const predictedNext = entry.dynamics.predict(
+      dynamicsFeaturesFor(sample.perception, predictedControls,
+        sample.previousPerception,
+        normalizedControls(sample.previousControls, options.tensorMap),
+        sample.goals, sample.previousGoals, options.tensorMap),
+      sample.perception);
     for (let index = 0; index < SECONDARY_PERCEPTION_COUNT; index++) {
       const scale = index === 3 ? Math.PI : index === 5 ? 0.7 : 1.0;
       const error = index === 3 || index === 5
@@ -437,21 +594,35 @@ export function runLessonExamples(
   const totalSamples = entry.dataset.samples.length;
   entry.totalSamples = totalSamples;
   entry.currentSample = 0;
+  const samples = entry.dataset.samples;
+  let aiApplied = normalizedControls(
+    samples[0]?.previousControls ?? [], options.tensorMap);
   onProgress?.();
   for (let sampleIndex = 0; sampleIndex < totalSamples; sampleIndex++) {
-    const sample = entry.dataset.samples[sampleIndex];
+    const sample = samples[sampleIndex];
     entry.currentSample = sampleIndex + 1;
     if (sampleIndex % 50 === 0 || sampleIndex === totalSamples - 1) {
       onProgress?.();
     }
     const policyFeatures = lessonPolicyFeatures(runners, sample);
-    const predictedControls = entry.policy.predict(policyFeatures,
+    const predictedRaw = entry.policy.predict(policyFeatures,
       sample.elementId);
-    const targetControls = normalizedControls(sample.controls);
+    const predictedControls = servoStepNormalized(aiApplied, predictedRaw,
+      options.tensorMap);
+    aiApplied = predictedControls;
+    // Expected output is the instructor's raw control decision from the
+    // inputs; the servo rate-limits it into the applied lever.
+    const targetControls = normalizedControls(sample.rawControls,
+      options.tensorMap);
     const primaryError = entry.policy.outputError(policyFeatures,
       sample.elementId, targetControls);
 
-    const predictedDynamicsInput = [...sample.perception, ...predictedControls];
+    const previousControls = normalizedControls(sample.previousControls,
+      options.tensorMap);
+    const predictedDynamicsInput = dynamicsFeaturesFor(
+      sample.perception, predictedControls, sample.previousPerception,
+      previousControls, sample.goals, sample.previousGoals,
+      options.tensorMap);
     const secondaryError = entry.dynamics.outputError(predictedDynamicsInput,
       sample.perception, sample.nextPerception);
     // ASI/VSI/ALT/HEAD/PITCH/BANK/RPM constrain the policy. Tactile axes
@@ -462,16 +633,23 @@ export function runLessonExamples(
     }
     const dynamicsInputError = entry.dynamics.inputError(
       predictedDynamicsInput, secondaryError);
+    const dControls = dynamicsControlGradient(dynamicsInputError,
+      options.tensorMap);
     const secondaryGradient = primaryError.map((_, channel) =>
       options.secondaryWeight / SECONDARY_PERCEPTION_COUNT
-        * (dynamicsInputError[PERCEPTION_LABELS.length + channel] ?? 0.0));
+        * (dControls[channel] ?? 0.0));
     policyEntries.push({ features: policyFeatures,
       elementId: sample.elementId, target: targetControls,
       extraGradient: secondaryGradient });
 
-    // Learn the causal model from the instructor's real controls, not from
-    // the student's possibly wrong controls.
-    const actualDynamicsInput = [...sample.perception, ...targetControls];
+    // Learn the causal model from the instructor's real applied controls,
+    // not from the student's possibly wrong controls.
+    const appliedTargetControls = normalizedControls(sample.controls,
+      options.tensorMap);
+    const actualDynamicsInput = dynamicsFeaturesFor(
+      sample.perception, appliedTargetControls, sample.previousPerception,
+      previousControls, sample.goals, sample.previousGoals,
+      options.tensorMap);
     dynamicsEntries.push({ features: actualDynamicsInput,
       dOutput: entry.dynamics.outputError(actualDynamicsInput,
         sample.perception, sample.nextPerception) });
@@ -490,11 +668,14 @@ export function runLessonExamples(
 
 /** Rows the dialog can paint before a worker's first progress message. */
 export function initialGroupRows(group: number, target: number,
-                                 status: BootRowStatus): readonly BootPretrainRow[] {
+                                 status: BootRowStatus,
+                                 map: TensorMap = DEFAULT_TENSOR_MAP):
+  readonly BootPretrainRow[] {
   const label = PRETRAIN_GROUPS[group].label;
   if (group === 0) {
-    return ALL_TENSORS.map((tensorId) => ({
+    return tensorIdsOf(map).map((tensorId) => ({
       group, groupLabel: label, kind: "tensor" as const, label: tensorId,
+      detail: tensorDetailOf(map, tensorId),
       iteration: 0, target, sample: 0, samples: 0, accuracy: null, status,
     }));
   }

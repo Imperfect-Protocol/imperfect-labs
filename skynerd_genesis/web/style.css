@@ -39,13 +39,16 @@ body {
   display: grid;
   /* the two grips are their own thin tracks, so they stay grabbable
    * even when the panel they resize is hidden (its track collapses) */
-  grid-template-columns: minmax(0, 1fr) 7px auto;
+  /* default widths: left map panel 20vw, right plots panel 20vw,
+   * the cockpit owns the remaining middle 60vw; the grips override
+   * these two outer tracks */
+  grid-template-columns: var(--map-w, 20vw) 7px minmax(0, 1fr) 7px var(--plots-w, 20vw);
   grid-template-rows: auto minmax(0, 1fr) 7px auto;
   grid-template-areas:
-    "toolbar toolbar toolbar"
-    "main sidegrip sidebar"
-    "bottomgrip bottomgrip bottomgrip"
-    "bottom bottom bottom";
+    "toolbar toolbar toolbar toolbar toolbar"
+    "main sidegrip sidebar leftgrip leftpanel"
+    "bottomgrip bottomgrip bottomgrip bottomgrip bottomgrip"
+    "bottom bottom bottom bottom bottom";
 }
 
 /* --- toolbar (top edge, full width) --------------------------------------- */
@@ -93,6 +96,48 @@ label select { text-transform: none; }
 #badge.ok { color: var(--good); }
 #badge.bad { color: var(--bad); }
 
+/* --- left side panel: the live instructor/AI control trace ---------------- */
+#leftPanel {
+  grid-area: leftpanel;
+  display: flex;
+  flex-direction: column;
+  width: auto;
+  min-height: 0;
+  padding: 10px 8px;
+  background: #08131d;
+  border-left: 1px solid var(--line);
+  overflow: hidden;
+}
+#leftPanel[hidden] { display: none; }
+#leftPanel #aiControlPanel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  border-bottom: none;
+  background: transparent;
+}
+#leftPanel #aiControlScroll {
+  flex: 1;
+  min-height: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+#leftPanel #aiControlsChart {
+  display: block;
+  height: auto;
+}
+#leftGrip {
+  grid-area: leftgrip;
+  width: 7px;
+  cursor: col-resize;
+}
+#leftGrip[hidden] { display: none; }
+#leftGrip::after { top: 25%; bottom: 25%; left: 3px; width: 1px; }
+
 /* --- main view (narration, the sky, the status line) ----------------------- */
 #stage {
   grid-area: main;
@@ -103,18 +148,7 @@ label select { text-transform: none; }
   gap: 8px;
   padding: 10px 12px 8px;
 }
-#narration {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--ink);
-  min-height: 24px;
-}
-#narration.stage-demo { color: var(--accent); }
-#narration.stage-repeat { color: #7fdcff; }
-#narration.stage-waves { color: var(--amber); }
-#narration.stage-flight { color: #7fdcff; }
-#narration.stage-hold { color: var(--dim); }#sky {
+#sky {
   flex: 1;
   min-height: 0;
   width: 100%;
@@ -125,9 +159,13 @@ label select { text-transform: none; }
 }
 #status {
   color: var(--dim);
-  font-size: 11px;
+  font-size: 10px;
   letter-spacing: 0.05em;
-  min-height: 16px;
+  min-height: 13px;
+  background: #000;
+  margin: 0 -10px -10px;
+  padding: 0 10px 9px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
 /* --- instrument sidebar (right edge, below the toolbar) ---------------------
@@ -153,7 +191,7 @@ label select { text-transform: none; }
 /* THE MAP'S HIDE LAW: dragging the grip far enough left (the sidebar
  * grows past the map's own 10% floor) hides the MAP column — the
  * sidebar then owns the whole width below the toolbar */
-#app.map-hidden { grid-template-columns: 0px 7px auto; }
+#app.map-hidden { grid-template-columns: 0px 7px auto 7px auto; }
 .cockpit-head {
   display: flex;
   justify-content: space-between;
@@ -242,9 +280,24 @@ label.cb input {
 #cockpit-foot {
   color: var(--dim); font-size: 10px; letter-spacing: 0.05em; min-height: 13px;
   background: #000;
-  margin: -9px -10px -10px;
-  padding: 5px 10px 9px;
+  margin: -9px -10px 0;
+  padding: 5px 10px 2px;
 }
+/* the classroom narration now rides under the cockpit in the same
+ * tiny readout type as the altitude / VSI / speed foot line */
+#narration {
+  color: var(--dim); font-size: 10px; font-weight: 500;
+  letter-spacing: 0.05em; min-height: 13px;
+  background: #000;
+  margin: 0 -10px 0;
+  padding: 0 10px 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#narration.stage-demo { color: var(--accent); }
+#narration.stage-repeat { color: #7fdcff; }
+#narration.stage-waves { color: var(--amber); }
+#narration.stage-flight { color: #7fdcff; }
+#narration.stage-hold { color: var(--dim); }
 
 /* --- results panel (bottom edge, ending at the sidebar's left edge) -------- */
 #results {
@@ -534,20 +587,21 @@ td .na { color: var(--dim); }
   background: linear-gradient(90deg, #0077c8, #35d0ff);
   transition: width 120ms linear;
 }
-/* The content: the cubes at FIXED size in a scrollable panel (they scroll
- * if the dialog is too narrow, they never shrink). */
+/* The content: the cubes scale to fill the available panel. */
 #bootContent {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   border: 1px solid var(--line, #12293a);
   border-radius: 0;
   background: #03070d;
+  display: flex;
 }
 #bootBrain {
   display: block;
-  width: 760px;
-  height: 440px;
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
 }
 /* The details drawer: the training log, closed by default — SHOW
  * DETAILS opens it over the cubes' panel. */
@@ -652,3 +706,114 @@ td .na { color: var(--dim); }
 .boot-dialog.expanded #bootContent { display: none; }
 .boot-dialog.expanded #bootDetails { display: flex; flex: 1; }
 .boot-dialog.expanded #bootLog { height: auto; flex: 1; overflow-y: auto; }
+
+/* Hover balloon over the boot brain's tensor cubes: dark card, bright
+ * type, inputs and outputs spelled out. */
+.brain-tooltip {
+  position: absolute;
+  z-index: 30;
+  max-width: 300px;
+  padding: 10px 12px;
+  pointer-events: none;
+  background: rgba(2, 7, 12, 0.96);
+  border: 1px solid rgba(120, 220, 255, 0.55);
+  border-radius: 4px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+  color: #e8fbff;
+  font: 12px/1.35 Rajdhani, "SF Mono", monospace;
+  text-align: left;
+}
+.brain-tooltip .bt-title {
+  color: #7fe0a8;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+.brain-tooltip .bt-meta {
+  color: #6e9bb5;
+  font-size: 11px;
+  margin-bottom: 7px;
+}
+.brain-tooltip .bt-row {
+  margin-top: 6px;
+  color: #dff6ff;
+}
+.brain-tooltip .bt-key {
+  color: #ffd166;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Highest-probability class in the live AI State table. */
+#tabAi .prob-highlight {
+  color: #7fe0a8;
+  font-weight: 700;
+  text-shadow: 0 0 8px rgba(127, 224, 168, 0.35);
+}
+
+/* Older AI State rows keep the same highlight positions, but dimmer:
+ * only the newest (first) row stays bright. */
+#tabAi tbody tr:not(:first-child) .prob-highlight {
+  color: #4f8a6d;
+  font-weight: 600;
+  text-shadow: none;
+}
+
+/* Toolbar brightness slider */
+input[type="range"] {
+  width: 110px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+/* Balloon help over the brightness slider: follows the thumb and shows
+ * the exact dB gain while hovered, focused or dragged. */
+.brightness-wrap {
+  position: relative;
+}
+.brightness-balloon {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: calc(8px + (100% - 16px) * var(--pos, 0.5));
+  transform: translate(-50%, -4px);
+  z-index: 60;
+  padding: 3px 7px;
+  white-space: nowrap;
+  background: rgba(2, 7, 12, 0.96);
+  border: 1px solid rgba(120, 220, 255, 0.55);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  color: #e8fbff;
+  font: 600 10px var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+.brightness-balloon::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-bottom-color: rgba(120, 220, 255, 0.55);
+}
+.brightness-wrap:hover .brightness-balloon,
+.brightness-wrap:focus-within .brightness-balloon,
+.brightness-wrap.dragging .brightness-balloon {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+/* THE GLARE LAYER: the sun's additive glare veil lives on its own
+ * canvas ABOVE everything — world, HUD, and console — so glare always
+ * renders separately on top rather than mixed into the light ink. */
+#glareCanvas, #glareCanvasL, #glareCanvasR {
+  mix-blend-mode: plus-lighter;
+  pointer-events: none;
+  z-index: 10;
+}

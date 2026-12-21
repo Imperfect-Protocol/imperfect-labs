@@ -49,3 +49,12 @@
   tests.
 - Wall-clock profiling is reported separately and never enters neural
   simulation time or deterministic hashes.
+- GPU tensor inference is opt-in/async (`src/brain/gpu/`, ADR-010);
+  synchronous tensor APIs and frozen goldens remain on the CPU. WGSL
+  kernels use f32; browser parity should use f32 tolerance. f16, ELL/block
+  sparse layouts and GPU training are not implemented.
+- Stage A lesson policy/dynamics inputs are deltified (ADR-009), but the
+  ten live Astra perception tensors still expose absolute classification
+  axes (PitchClass, AltitudeBand, etc.). Simulator physics is the
+  golden-frozen 50 Hz (20 ms) clock, so delta sampling is 20 ms; a true
+  2 ms cadence requires changing and re-freezing the physics clock.
