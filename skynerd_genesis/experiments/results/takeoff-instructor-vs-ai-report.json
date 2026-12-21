@@ -1,0 +1,115 @@
+{
+  "lesson": "takeoff",
+  "samples": 7980,
+  "duration_s": 79.8,
+  "training": {
+    "solver": "least-squares backprop objective + on-policy self-run rounds",
+    "iterations": 1,
+    "demoWeight": 1,
+    "ridge": 1e-8,
+    "successFraction": 0.03,
+    "successMaxRad": 0.015,
+    "successMeanRad": 0.001,
+    "seed": 5031,
+    "sampleIntervalMs": 10
+  },
+  "channels": [
+    {
+      "label": "Steering X",
+      "accuracy": 1,
+      "maxNormalizedError": 0
+    },
+    {
+      "label": "Steering Y",
+      "accuracy": 0.9998070291892303,
+      "maxNormalizedError": 0.03212126176767749
+    },
+    {
+      "label": "Rudder",
+      "accuracy": 1,
+      "maxNormalizedError": 0
+    },
+    {
+      "label": "Throttle",
+      "accuracy": 0.9999999950532941,
+      "maxNormalizedError": 5.260460023137625e-7
+    }
+  ],
+  "steeringY": {
+    "accuracy": 0.9998070291892303,
+    "maxNormalizedError": 0.03212126176767749,
+    "meanAbsoluteErrorRad": 0.00018576760044326798
+  },
+  "errorThresholdRad": 0.001,
+  "errorSamples": 232,
+  "errorFraction": 0.029087261785356068,
+  "peakCount": 21,
+  "selfRun": {
+    "ticks": 7976,
+    "twinTicks": 7976,
+    "alive": false,
+    "twinAlive": true,
+    "finished": true,
+    "crashed": false,
+    "lastElement": "level off",
+    "lastAltitudeFt": 987.5,
+    "errorSamples": 232,
+    "errorFraction": 0.02909,
+    "peaks": 21,
+    "meanAbsErrorRad": 0.000186,
+    "maxAbsErrorRad": 0.011739,
+    "closeEnough": true
+  },
+  "openLoop": {
+    "samples": 7980,
+    "errorSamples": 298,
+    "errorFraction": 0.03734335839598998,
+    "meanAbsErrorRad": 0.00010741627271132401,
+    "maxAbsErrorRad": 0.006546291849365386
+  },
+  "closeEnough": true,
+  "history": [
+    {
+      "iteration": 0,
+      "trainMs": 112,
+      "demoEntries": 7980,
+      "studentEntries": 0,
+      "ticks": 7980,
+      "twinTicks": 7979,
+      "alive": true,
+      "twinAlive": false,
+      "finished": false,
+      "crashed": false,
+      "lastElement": "level off",
+      "lastAltitudeFt": 988.3,
+      "errorSamples": 299,
+      "errorFraction": 0.03747,
+      "peaks": 20,
+      "meanAbsErrorRad": 0.000445,
+      "maxAbsErrorRad": 0.043793,
+      "closeEnough": false
+    },
+    {
+      "iteration": 1,
+      "trainMs": 178,
+      "demoEntries": 7980,
+      "studentEntries": 7980,
+      "ticks": 7976,
+      "twinTicks": 7976,
+      "alive": false,
+      "twinAlive": true,
+      "finished": true,
+      "crashed": false,
+      "lastElement": "level off",
+      "lastAltitudeFt": 987.5,
+      "errorSamples": 232,
+      "errorFraction": 0.02909,
+      "peaks": 21,
+      "meanAbsErrorRad": 0.000186,
+      "maxAbsErrorRad": 0.011739,
+      "closeEnough": true
+    }
+  ],
+  "checkpoint": "weights/takeoff-pattern-policy.csv",
+  "trace": "experiments/results/takeoff-steering-y.csv"
+}

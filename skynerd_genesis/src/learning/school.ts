@@ -65,6 +65,7 @@ export class InstructorTwin {
   readonly hand: InstructorHand;
   private ended = false;
   private lastRaw: Float64Array | null = null;
+  private lastDemand: Float64Array | null = null;
 
   constructor(readonly lesson: Lesson) {
     this.aircraft = new Aircraft(lesson.spawn());
@@ -76,11 +77,26 @@ export class InstructorTwin {
     return !this.ended;
   }
 
+  /** The instructor's raw control demand from the last observe() —
+   *  the expected output for the inputs at that tick, before limit
+   *  clamping and hand easing. */
+  get rawTargets(): Float64Array | null {
+    return this.lastDemand === null
+      ? null : Float64Array.from(this.lastDemand);
+  }
+
   /** The instructor's decision data for THIS tick: the element it is
    *  in and the actions its hands are stamping (computed from the raw
    *  targets BEFORE the easing moves the levers). */
   observe(): { elementId: number; actions: Int32Array } {
-    const raw = this.cursor.phaseTargets(this.aircraft.body);
+    const demand = this.cursor.phaseTargets(this.aircraft.body, false);
+    this.lastDemand = demand;
+    const raw = Float64Array.from(demand);
+    for (let channel = 0; channel < 3; channel++) {
+      raw[channel] = Math.max(SURFACE_LIMITS[channel][0],
+        Math.min(SURFACE_LIMITS[channel][1], raw[channel]));
+    }
+    raw[3] = Math.max(0.0, Math.min(1.0, raw[3]));
     this.lastRaw = raw;
     let actions = FlightSchool.movingLevels(
       raw, this.aircraft.surfacePositions);
@@ -177,7 +193,8 @@ export const DESIRE_DESCEND = 3;
 export const DESIRE_LEVEL = 4;
 export const DESIRE_RECOVER = 5;
 
-export const DECISION_EVERY = 10;        // same 5 Hz decision clock as flight
+export const SCHOOL_DT = 1.0 / 100.0;     // 10 ms fixed physics/sampling clock (100 Hz)
+export const DECISION_EVERY = 20;         // 5 Hz decision clock = 0.2 s at 100 Hz
 const AILERON_LIMIT = SURFACE_LIMITS[0][1];
 const ELEVATOR_LIMIT = SURFACE_LIMITS[1][1];
 const RUDDER_LIMIT = SURFACE_LIMITS[2][1];
@@ -377,10 +394,45 @@ export interface PhaseReadings {
   heading: number;
   /** Heading rate, rad/s (positive = turning right). */
   headingRate: number;
-  /** Ticks (1/50 s) spent in this phase. */
+  /** Ticks (10 ms) spent in this phase. */
   ticks: number;
   /** Angle of attack, rad (for stall detection). */
   alpha: number;
+}
+
+/** The relational pattern one maneuver element closes, for pattern learning. */
+export interface ElementPattern {
+  /** bank target minus current bank, rad; null when the element has no bank law. */
+  readonly bankError: number | null;
+  /** pitch target minus current pitch, rad; null for direct-stick elements. */
+  readonly pitchError: number | null;
+  /** speed target minus current airspeed, m/s; null when speed is not held. */
+  readonly speedError: number | null;
+  /** vertical-speed target minus current VSI, m/s; null when not held. */
+  readonly vsError: number | null;
+  /** heading target minus current heading, rad; null outside heading holds. */
+  readonly headingError: number | null;
+  /** remaining turn to the heading-hold landing, rad; null outside turns. */
+  readonly turnRemaining: number | null;
+  /** the instructor's slow pitch integral, rad (a real recurrent state). */
+  readonly pitchIntegral: number;
+  /** accumulated heading change in this element, rad. */
+  readonly turned: number;
+  /** +1 right, -1 left while a heading-hold roll-out is flying. */
+  readonly turnDirection: number;
+  readonly rateP: number;
+  readonly rateQ: number;
+  readonly rateR: number;
+  readonly alpha: number;
+  readonly hasBankTarget: boolean;
+  readonly hasPitchTarget: boolean;
+  readonly hasSpeedTarget: boolean;
+  readonly hasVsTarget: boolean;
+  readonly hasHeadingTarget: boolean;
+  /** One-way latch: a pitch-capture element has handed off to normal hold. */
+  readonly captureDone: boolean;
+  /** Base throttle setting before the speed-hold correction. */
+  readonly throttleBase: number;
 }
 
 /** Rudder jobs: a fixed deflection, top rudder in a bank, or anti-spin. */
@@ -503,6 +555,59 @@ export abstract class FlightElement {
       || (this.law.elevatorOverride ?? 0.0) > 0.0;
   }
 
+  /**
+   * The element's PATTERN, not its path: the reference errors and maneuver
+   * progress the instructor's control law actually closes. Pattern learning
+   * trains on these relationships; it never needs the sample index.
+   */
+  pattern(r: PhaseReadings, cursor: PhaseCursor): ElementPattern {
+    const bankTarget = this.law.headingTo !== undefined
+      ? clamp(1.4 * wrapPi(this.law.headingTo() - r.heading), AILERON_LIMIT)
+      : this.law.headingHold === true
+      ? clamp(1.4 * wrapPi(cursor.turnDirection
+          * (this.law.turnAmount ?? Math.PI) - r.turned), AILERON_LIMIT)
+      : this.law.bankTarget ?? null;
+    const headingTarget = this.law.headingTo !== undefined
+      ? this.law.headingTo()
+      : this.law.headingHold === true
+      ? cursor.turnDirection * (this.law.turnAmount ?? Math.PI)
+      : null;
+    const pitchTarget = this.law.elevatorOverride !== undefined
+      ? null
+      : this.law.pitchTarget !== undefined
+      ? this.law.pitchTarget
+      : this.law.pitchCapture === true
+      ? levelAttitudeRad(r.airspeed, r.bank)
+      : levelAttitudeRad(r.airspeed, r.bank)
+        + clamp(0.06 * ((this.law.vsTarget ?? 0.0) - r.vsMps), 0.25);
+    return {
+      bankError: bankTarget === null ? null : bankTarget - r.bank,
+      pitchError: pitchTarget === null ? null : pitchTarget - r.pitch,
+      speedError: this.law.speedTarget === undefined
+        ? null : this.law.speedTarget - r.airspeed,
+      vsError: this.law.vsTarget === undefined
+        ? null : this.law.vsTarget - r.vsMps,
+      headingError: headingTarget === null
+        ? null : wrapPi(headingTarget - r.heading),
+      turnRemaining: headingTarget === null
+        ? null : wrapPi(headingTarget - r.heading),
+      pitchIntegral: cursor.pitchIntegral,
+      turned: r.turned,
+      turnDirection: cursor.turnDirection,
+      rateP: r.rateP,
+      rateQ: r.rateQ,
+      rateR: r.rateR,
+      alpha: r.alpha,
+      hasBankTarget: bankTarget !== null,
+      hasPitchTarget: pitchTarget !== null,
+      hasSpeedTarget: this.law.speedTarget !== undefined,
+      hasVsTarget: this.law.vsTarget !== undefined,
+      hasHeadingTarget: headingTarget !== null,
+      captureDone: this.law.pitchCapture === true && cursor.captureDone,
+      throttleBase: this.law.throttle,
+    };
+  }
+
   /** Element exit condition — the instructor's decision tree. */
   abstract done(r: PhaseReadings): boolean;
 
@@ -510,7 +615,8 @@ export abstract class FlightElement {
    * The instructor's raw deflection targets for this element: the shared
    * feedback law over the element's commanded channels.
    */
-  targets(r: PhaseReadings, cursor: PhaseCursor): Float64Array {
+  targets(r: PhaseReadings, cursor: PhaseCursor,
+          clampToLimits: boolean = true): Float64Array {
     // The bank being held: the element's, or — in a heading-hold
     // roll-out — the bank that closes the remaining turn onto ±180°.
     const bankTarget = this.law.headingTo !== undefined
@@ -531,10 +637,11 @@ export abstract class FlightElement {
     } else if (bankTarget === undefined) {
       aileron = 0.0;
     } else {
-      // The roll feedforward needs flying airspeed; parked on the runway
-      // (qDyn ~ 0) it is undefined and the plain bank-hold flies the roll.
-      if (r.airspeed < 5.0) {
-        aileron = clamp(0.8 * (bankTarget - r.bank) + 0.9 * r.rateP, AILERON_LIMIT);
+      // The roll feedforward needs flying airspeed; near zero / deep
+      // stall (qDyn tiny) it would divide by almost nothing and demand
+      // huge aileron, so the plain bank-hold flies the roll there.
+      if (r.airspeed < 20.0 || Math.abs(r.alpha) > 0.25) {
+        aileron = 0.8 * (bankTarget - r.bank) + 0.9 * r.rateP;
       } else {
         const qDyn = 0.5 * RHO_SEA_LEVEL * r.airspeed * r.airspeed;
         const kx = qDyn * SCHOOL_TABLES.wingArea * SCHOOL_TABLES.wingspan
@@ -544,9 +651,8 @@ export abstract class FlightElement {
         const rollFF = -requiredP * SCHOOL_TABLES.inertiaX * kx
           / (qDyn * SCHOOL_TABLES.wingArea * SCHOOL_TABLES.wingspan
              * SCHOOL_TABLES.clDa);
-        aileron = clamp(0.8 * (bankTarget - r.bank)
-                        + 0.9 * (r.rateP - requiredP) + rollFF,
-                        AILERON_LIMIT);
+        aileron = 0.8 * (bankTarget - r.bank)
+          + 0.9 * (r.rateP - requiredP) + rollFF;
       }
     }
     // elevator: pitch-hold, vs-hold (with a slow integral), or an override
@@ -562,7 +668,7 @@ export abstract class FlightElement {
       // pitch rate -> 0 exactly as pitch -> level.
       const levelPitch = levelAttitudeRad(r.airspeed, r.bank);
       const excess = r.pitch - levelPitch;
-      if (this.law.pitchCapture === true
+      if (this.law.pitchCapture === true && !cursor.captureDone
           && (excess > CAPTURE_DONE || Math.abs(r.rateQ) > CAPTURE_RATE_DEAD)) {
         // The FIRM INPUT, REDUCED GRADUALLY: the instructor pushes the
         // nose down at a commanded rate (positive q is nose-down) — a real,
@@ -576,9 +682,13 @@ export abstract class FlightElement {
           / SCHOOL_TABLES.cmDe;
         // The trim integral stays frozen through the capture (the stick
         // feedforward holds the trim); the normal hold resumes it, from 0.
-        elevator = clamp(stickFF + CAPTURE_KD * (r.rateQ - commandedRate),
-                         ELEVATOR_LIMIT);
+        elevator = stickFF + CAPTURE_KD * (r.rateQ - commandedRate);
       } else {
+      if (this.law.pitchCapture === true) {
+        // The capture is a one-way transition into the normal hold; without
+        // the latch the two laws chatter when rateQ sits on the boundary.
+        cursor.captureDone = true;
+      }
       // The pitch target: the element's commanded attitude, or — in the
       // "VSI 0" elements — the level trim at the CURRENT speed and bank:
       // the nose slightly above the horizon, lift's vertical component
@@ -599,10 +709,9 @@ export abstract class FlightElement {
       const stickFF = (SCHOOL_TABLES.cm0 + SCHOOL_TABLES.cmAlpha * targetPitch)
         / SCHOOL_TABLES.cmDe;
       cursor.pitchIntegral = Math.max(-0.05, Math.min(0.15,
-        cursor.pitchIntegral + 0.30 * (targetPitch - r.pitch) * (1.0 / 50.0)));
-      elevator = clamp(0.9 * (targetPitch - r.pitch) + cursor.pitchIntegral
-                       + 0.25 * r.rateQ + stickFF,
-                       ELEVATOR_LIMIT);
+        cursor.pitchIntegral + 0.30 * (targetPitch - r.pitch) * SCHOOL_DT));
+      elevator = 0.9 * (targetPitch - r.pitch) + cursor.pitchIntegral
+        + 0.25 * r.rateQ + stickFF;
       }
     }
     // rudder: fixed, top rudder (steep turns), anti-spin, or pro-spin entry
@@ -613,7 +722,7 @@ export abstract class FlightElement {
       rudder = this.law.bankTarget === undefined ? 0.0
         : -Math.sign(this.law.bankTarget) * 0.05;
     } else if (this.law.rudder === "antiSpin") {
-      rudder = clamp(-0.5 * r.rateR, RUDDER_LIMIT);
+      rudder = -0.5 * r.rateR;
     } else if (this.law.rudder === "proSpin") {
       // Full rudder WITH the spin's rotation: left spin = left rudder,
       // right spin = right rudder.
@@ -626,8 +735,14 @@ export abstract class FlightElement {
     // and SPEED ON THE POWER, the way a real pilot does.
     const throttle = this.law.speedTarget === undefined
       ? this.law.throttle
-      : Math.max(0.0, Math.min(1.0,
-          this.law.throttle + 0.05 * (this.law.speedTarget - r.airspeed)));
+      : this.law.throttle + 0.05 * (this.law.speedTarget - r.airspeed);
+    if (clampToLimits) {
+      return Float64Array.of(
+        clamp(aileron, AILERON_LIMIT),
+        clamp(elevator, ELEVATOR_LIMIT),
+        clamp(rudder, RUDDER_LIMIT),
+        Math.max(0.0, Math.min(1.0, throttle)));
+    }
     return Float64Array.of(aileron, elevator, rudder, throttle);
   }
 }
@@ -638,6 +753,8 @@ export class PhaseCursor {
   ticks = 0;
   turned = 0.0;
   pitchIntegral = 0.0;   // residual only — the stick feedforward carries the trim
+  /** One-way latch: a pitch-capture element has handed off to normal hold. */
+  captureDone = false;
   /** Turn direction while a heading-hold roll-out is flying (+1 right, −1 left). */
   turnDirection = 1;
   private lastHeading = 0.0;
@@ -680,6 +797,7 @@ export class PhaseCursor {
       this.index += 1;
       this.ticks = 0;
       this.pitchIntegral = 0.0;   // the stick feedforward retrims instantly
+      this.captureDone = false;
       if (!carry) {
         this.turned = 0.0;
       }
@@ -721,9 +839,11 @@ export class PhaseCursor {
     };
   }
 
-  /** The instructor's raw deflection targets for the current element. */
-  phaseTargets(body: RigidBody): Float64Array {
-    return this.current.targets(this.readings(body), this);
+  /** The instructor's raw deflection targets for the current element.
+   *  `clampToLimits = false` returns the unclamped demand for training. */
+  phaseTargets(body: RigidBody, clampToLimits: boolean = true):
+    Float64Array {
+    return this.current.targets(this.readings(body), this, clampToLimits);
   }
 }
 
@@ -1191,7 +1311,7 @@ export class LevelOffElement extends FlightElement {
   }
 
   done(r: PhaseReadings): boolean {
-    return r.ticks >= 150 && Math.abs(r.vsMps) < 0.3;
+    return r.ticks >= 300 && Math.abs(r.vsMps) < 0.3;
   }
 }
 
@@ -1217,7 +1337,7 @@ export class CruiseElement extends FlightElement {
   ];
 
   done(r: PhaseReadings): boolean {
-    return r.ticks >= 1000;
+    return r.ticks >= 2000;
   }
 }
 
@@ -1315,7 +1435,7 @@ export class SettleElement extends FlightElement {
   }
 
   done(r: PhaseReadings): boolean {
-    return r.ticks >= 150 && Math.abs(r.vsMps) < 0.5;
+    return r.ticks >= 300 && Math.abs(r.vsMps) < 0.5;
   }
 }
 
@@ -1487,7 +1607,13 @@ export class PushElement extends FlightElement {
   ];
 
   done(r: PhaseReadings): boolean {
-    return r.airspeed >= SYLLABUS.diveOutMps;
+    // A falling aircraft can already be above diveOutMps while still
+    // stalled (high alpha, nose near the horizon). The push must
+    // actually establish the nose-down, unstalled dive before the
+    // climb law takes over; otherwise the climb pulls into a spin.
+    return r.pitch <= GOAL_TOLERANCES.pitchDive
+      && r.airspeed >= SYLLABUS.diveOutMps
+      && r.alpha < 0.2;
   }
 }
 
@@ -1504,7 +1630,7 @@ export class DropWingElement extends FlightElement {
   }
 
   done(r: PhaseReadings): boolean {
-    return this.spinSign * r.rateR >= 0.6 || r.ticks >= 200;
+    return this.spinSign * r.rateR >= 0.6 || r.ticks >= 400;
   }
 }
 
@@ -1520,7 +1646,7 @@ export class SpinElement extends FlightElement {
   }
 
   done(r: PhaseReadings): boolean {
-    return r.ticks >= 100;
+    return r.ticks >= 200;
   }
 }
 
@@ -1827,9 +1953,26 @@ export class ShadowFlight extends ExamFlight {
  * network ALWAYS decides — the AI state log stays live whatever is
  * at the controls.
  */
+/** Optional deltified policy adapter used by the classroom's AI line /
+ *  controls. Implemented in the app layer (lesson pattern tracker). */
+export interface PatternBrain {
+  reset(initial?: ArrayLike<number>): void;
+  predict(tick: number, aircraft: Aircraft, world: World,
+          cursor: PhaseCursor, controlsBefore: ArrayLike<number>,
+          dt: number): { controls: Float64Array; elementId: number };
+  /** Optional instructor-driven learning using the same unified rules
+   *  as offline training (Pair: Instructor / Pair: AI practice). */
+  learnFromInstructor?(tick: number, aircraft: Aircraft, world: World,
+                       cursor: PhaseCursor,
+                       rawTargets: ArrayLike<number>, dt: number): void;
+}
+
 export class SoloFlight extends ExamFlight {
   private readonly twin: InstructorTwin;
   private readonly timeEpoch: number;
+  private readonly patternBrain: PatternBrain | null;
+  private patternControls: Float64Array | null = null;
+  private patternPreviousControls: Float64Array;
   /** THE CONTROLLER at the machine's controls — the polymorphic socket
    *  (all mode logic lives in the AircraftController classes, never
    *  here). Swapped whole when the controls dropdown changes. */
@@ -1849,7 +1992,7 @@ export class SoloFlight extends ExamFlight {
 
   constructor(school: FlightSchool, lesson: Lesson, ai: AiPilot,
               rng: NumpyPcg64, timeEpoch: number, mode: ControlMode,
-              twin?: InstructorTwin) {
+              twin?: InstructorTwin, patternBrain?: PatternBrain) {
     // THE ATTEMPT CAP — the show's safety: an attempt that never
     // completes (an AI stuck on the runway, a cursor that cannot
     // advance) ends after 2.2x the demonstration's length, graded
@@ -1862,6 +2005,10 @@ export class SoloFlight extends ExamFlight {
     this.mode = mode;
     this.twin = twin ?? new InstructorTwin(lesson);
     this.ai = ai;
+    this.patternBrain = patternBrain ?? null;
+    this.patternPreviousControls = Float64Array.from(
+      startCommandsFor(lesson.startKind));
+    this.patternBrain?.reset(startCommandsFor(lesson.startKind));
     // A fresh attempt over the same memory: the runtime resets at the
     // maneuver's first element, and the repeat flies what it remembers.
     ai.beginFlight(lesson.phases[this.chosenIndex].elementId);
@@ -1902,6 +2049,20 @@ export class SoloFlight extends ExamFlight {
 
   get twinFlying(): boolean {
     return this.twin.flying;
+  }
+
+  /** The instructor's eased ideal levers at this tick — the reference
+   *  line of the 10 ms control trace (a copy: the hand stays sealed). */
+  get instructorControls(): Float64Array {
+    return Float64Array.from(this.twin.hand.commands);
+  }
+
+  /** The AI's own proposed levers at this tick — the student's line of
+   *  the 10 ms control trace, whether or not its hands fly. */
+  get aiControls(): Float64Array {
+    return this.patternControls !== null
+      ? Float64Array.from(this.patternControls)
+      : this.ai.commandedControls;
   }
 
   /** THE UI's STATE VIEW — the AI state log's snapshot of the
@@ -1947,12 +2108,43 @@ export class SoloFlight extends ExamFlight {
       goalId: this.lesson.goalId,
       candidates: this.candidates,
     };
+    const heldBefore = this.controller.heldByInstructor;
+    const controlsBefore = Float64Array.from(this.commandsNow);
     this.commandsNow = this.controller.step(sighting, this.commandsNow);
+    if (this.patternBrain !== null) {
+      if (!this.controller.heldByInstructor) {
+        // Match the instructor pattern's recurrent pitch-integral state.
+        this.cursor.phaseTargets(this.body);
+      }
+      const prediction = this.patternBrain.predict(this.tick,
+        this.aircraft, this.school.world, this.cursor,
+        controlsBefore, dt);
+      this.patternControls = Float64Array.from(prediction.controls);
+      if (!this.controller.heldByInstructor) {
+        this.commandsNow = Float64Array.from(prediction.controls);
+        this.patternPreviousControls = Float64Array.from(
+          prediction.controls);
+      }
+      if ((this.mode === "both-suggest" || this.mode === "both-guarded")
+          && this.patternBrain.learnFromInstructor !== undefined) {
+        const rawTargets = this.twin.rawTargets;
+        if (rawTargets !== null) {
+          this.patternBrain.learnFromInstructor(this.tick, this.aircraft,
+            this.school.world, this.cursor, rawTargets, dt);
+        }
+      }
+    }
     // The AI's claim drives the grading only — never the machine's
     // cursor (the instructor flies the TRUE element; the early-yoke
     // bug was exactly a speculative cursor adoption).
     const intent = this.ai.lastIntent;
-    if (intent !== null && this.tick % DECISION_EVERY === 0) {
+    if (this.patternBrain !== null) {
+      this.chosenIndex = Math.min(this.cursor.index,
+        this.lesson.phases.length - 1);
+      if (this.tick % DECISION_EVERY === 0) {
+        this.trace.record(this.chosenIndex, this.cursor.readings(this.body));
+      }
+    } else if (intent !== null && this.tick % DECISION_EVERY === 0) {
       if (intent.elementId !== this.chosenElement.elementId) {
         let index = this.chosenIndex;
         while (index < this.lesson.phases.length - 1
@@ -1965,7 +2157,9 @@ export class SoloFlight extends ExamFlight {
     }
     const twinFlying = this.twin.step(this.school);
     const machineFlying = this.tickPhysics(this.commandsNow);
-    this.commandsNow = this.controller.relax(this.commandsNow, dt);
+    if (!(this.patternBrain !== null && !this.controller.heldByInstructor)) {
+      this.commandsNow = this.controller.relax(this.commandsNow, dt);
+    }
     if (!machineFlying || !twinFlying) {
       this.release();
       return false;
@@ -1999,7 +2193,7 @@ export class FlightSchool {
   readonly instruments: FlightInstruments;
   readonly world: World;
   readonly imprintAmount = 1.0;
-  readonly dt = 1.0 / 50.0;
+  readonly dt = SCHOOL_DT;
   graduate: ServoPolicy | null = null;
   readonly lessons = new Map<string, Lesson>();
   private readonly prepared = new Map<string, {

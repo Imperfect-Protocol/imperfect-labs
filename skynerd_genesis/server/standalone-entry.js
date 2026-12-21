@@ -13,12 +13,19 @@ import path from 'node:path';
 const root = process.env.STATIC_ROOT || '/dist';
 const port = Number(process.env.PORT || 8080);
 
+// Cross-origin isolation for the boot curriculum's shared tensor buffer.
+const isolationHeaders = {
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-embedder-policy': 'require-corp',
+};
+
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
   '.wasm': 'application/wasm',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -65,7 +72,7 @@ function pickFile(url) {
 }
 
 function send(res, status, body, headers = {}) {
-  res.writeHead(status, headers);
+  res.writeHead(status, { ...isolationHeaders, ...headers });
   res.end(body);
 }
 
@@ -88,6 +95,7 @@ http.createServer((req, res) => {
     const body = fs.readFileSync(file);
     const ext = path.extname(file);
     res.writeHead(200, {
+      ...isolationHeaders,
       'content-type': mimeTypes[ext] || 'application/octet-stream',
       'cache-control': file.includes('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
     });

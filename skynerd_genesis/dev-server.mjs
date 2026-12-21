@@ -20,11 +20,19 @@ const roots = {
   "/reference/": path.join(here, "reference"),
 };
 
+// SharedArrayBuffer needs a cross-origin-isolated page. Every response,
+// including 404s, carries the pair so Web Workers can share tensor memory.
+const ISOLATION_HEADERS = {
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-embedder-policy": "require-corp",
+};
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".ico": "image/x-icon",
@@ -51,7 +59,10 @@ function serve(urlPath, res) {
     }
   }
   if (!resolved) {
-    res.writeHead(404, { "content-type": "text/plain" });
+    res.writeHead(404, {
+      "content-type": "text/plain",
+      ...ISOLATION_HEADERS,
+    });
     res.end("404 not found");
     return;
   }
@@ -59,17 +70,36 @@ function serve(urlPath, res) {
   res.writeHead(200, {
     "content-type": MIME[ext] ?? "application/octet-stream",
     "cache-control": "no-store",
+    ...ISOLATION_HEADERS,
   });
   fs.createReadStream(resolved).pipe(res);
 }
 
-// tsc --watch keeps build-web fresh during development.
+// tsc --watch keeps build-web fresh during development. Each rebuild
+// re-emits the imperfect-graphics sources with their extensionless
+// internal specifiers, so the import fixer follows every compilation
+// (debounced on watcher output; the fixer itself is idempotent).
 const watcher = spawn("tsc", ["-p", "tsconfig.web.json", "--watch", "--preserveWatchOutput"], {
-  stdio: "inherit",
+  stdio: ["inherit", "pipe", "inherit"],
 });
 watcher.on("error", () => {
   console.error("(tsc --watch failed to start; run `npx tsc -p tsconfig.web.json` manually)");
 });
+{
+  const { fixGraphicsImports } = await import("./tools/fix-graphics-imports.mjs");
+  let fixTimer = null;
+  const runFixer = () => {
+    clearTimeout(fixTimer);
+    fixTimer = setTimeout(() => {
+      const { fixed } = fixGraphicsImports();
+      if (fixed > 0) {
+        console.log(`(fix-graphics-imports: ${fixed} files updated after rebuild)`);
+      }
+    }, 300);
+  };
+  watcher.stdout.on("data", () => runFixer());
+  runFixer();
+}
 
 const server = http.createServer((req, res) => {
   serve(decodeURIComponent(req.url.split("?")[0]), res);

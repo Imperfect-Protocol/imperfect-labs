@@ -5,7 +5,7 @@
  * the headless harness (no toolbar) renders exactly as before.
  */
 import { SKY_MOODS, DEFAULT_TIME_OF_DAY,
-         type SkyMood, type TimeOfDay } from "../pipeline/index.js";
+         type SkyMood, type TimeOfDay } from "imperfect-graphics";
 
 /** The lens flare families (the dropdown's choices). */
 export type LensFlare = "none" | "panavision" | "michaelbay";
@@ -17,9 +17,11 @@ export const RENDER_STATE = {
    *  does a map lookup). */
   mood: SKY_MOODS[DEFAULT_TIME_OF_DAY] as SkyMood,
   /** The flare family drawn over the world, under the instruments. */
-  flare: "none" as LensFlare,
+  flare: "michaelbay" as LensFlare,
   /** The biome checkerboard (the GPU uniform's extras.x). */
-  checker: true,
+  checker: false,
+  /** HDR brightness multiplier (toolbar slider). */
+  brightness: 1.0,
 };
 
 /** The dropdown changed: swap the mood. */

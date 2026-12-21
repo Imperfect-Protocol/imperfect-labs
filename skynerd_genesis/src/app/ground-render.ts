@@ -4,11 +4,15 @@
  * reference path's twin). One small record, set from the toolbar,
  * read by every sample: the relief's sun and the ambient scale.
  */
-import type { SkyMood } from "../pipeline/index.js";
+import type { SkyMood } from "imperfect-graphics";
 
 export const groundRender = {
   /** The biome checkerboard (the GPU uniform's extras.x). */
-  checker: true,
+  checker: false,
+  /** Hill shadows via the cached corner-ray field (the GPU features.z). */
+  sunShadows: false,
+  /** The sun's glare veil (the GPU features.y toggle's CPU twin). */
+  glare: true,
   /** The mood the relief's sun and the ambient follow. */
   mood: null as SkyMood | null,
 

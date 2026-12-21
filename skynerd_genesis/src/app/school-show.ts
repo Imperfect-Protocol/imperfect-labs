@@ -10,7 +10,7 @@
  */
 import {
   FlightSchool, SoloFlight, InstructorTwin, gradeName, DECISION_EVERY,
-  type Lesson, type GoalReportRow, RNG0_STATE, RNG0_INC,
+  SCHOOL_DT, type Lesson, type GoalReportRow, RNG0_STATE, RNG0_INC,
 } from "../learning/school.js";
 import { FlightInstruments } from "../learning/instruments.js";
 import { ServoPolicy } from "../learning/servo-tensor.js";
@@ -23,6 +23,10 @@ import { Scene, type SceneAircraft } from "./scene.js";
 import { hudDelta, readoutOf, type HudDelta } from "./hud-delta.js";
 import type { ControlMode } from "../learning/guardian.js";
 import { controlModeLabel } from "../learning/guardian.js";
+import { ControlTrace } from "./control-trace.js";
+import { makeLessonPatternBrain } from "./takeoff-pattern-brain.js";
+import { AstraMonitor } from "./astra-monitor.js";
+import { DEFAULT_PROFILE } from "../brain/config/profile.js";
 
 const TRAIL_CAP = 1200;
 
@@ -81,7 +85,7 @@ export const GOAL_PHRASES: Record<string, string> = {
  * holding the finished result before the next one. */
 export type ShowStage = "flight" | "hold";
 
-const DT = 1.0 / 50.0;
+const DT = SCHOOL_DT;
 /** Once a flight is done, the result shows this long before the next
  * attempt begins. */
 const HOLD_S = 3.0;
@@ -132,18 +136,18 @@ export class FlightSchoolShow {
   private entry: SceneAircraft;
   private lastScore: number | null = null;
   private lastScoreByInstructor = false;
+  private readonly patternBrains = new Map<string, ReturnType<typeof makeLessonPatternBrain>>();
+  private readonly tensorMonitor = new AstraMonitor(DEFAULT_PROFILE);
   /** The school's monotonic epoch — each attempt's teach pulses land
    * in the next epoch, keeping the memory time-ordered. */
   private demoEpoch = 0;
   /** The classroom's dice, shared by the attempts. */
   private readonly rng = new NumpyPcg64(RNG0_STATE, RNG0_INC);
   /** THE CONTROLS DROPDOWN's sticky choice — one aircraft, one mode,
-   *  carried across attempts. The classroom's default is PAIR:
-   *  INSTRUCTOR (both-suggest): the instructor's hands fly the
-   *  machine while the AI suggests and learns from them every window;
-   *  the person gives the aircraft wholly to the AI with the dropdown
-   *  when they want the student's solo attempt. */
-  controlsMode: ControlMode = "both-suggest";
+   *  carried across attempts. The classroom's default is SOLO: AI —
+   *  the student flies alone while the instructor's ideal path stays
+   *  invisible beside it for grading and the delta. */
+  controlsMode: ControlMode = "ai";
 
   /** THE CLASSROOM'S STUDENT — the ONE encapsulated tensor brain, its
    *  memory transplanted from the boot graduate and carried attempt to
@@ -179,10 +183,16 @@ export class FlightSchoolShow {
    * 3000 ft / 80 mph for everything else), in the controls mode the
    * dropdown last chose. */
   private startFlight(): void {
+    this.controlTrace.clear();
     const twin = new InstructorTwin(this.lesson);
+    let patternBrain = this.patternBrains.get(this.lesson.name);
+    if (patternBrain === undefined) {
+      patternBrain = makeLessonPatternBrain(this.lesson.name, this.lesson, true);
+      this.patternBrains.set(this.lesson.name, patternBrain);
+    }
     this.flight = new SoloFlight(this.school, this.lesson, this.student,
                                  this.rng, this.demoEpoch++,
-                                 this.controlsMode, twin);
+                                 this.controlsMode, twin, patternBrain ?? undefined);
     this.entry = this.scene.replace(this.entry, {
       label: "Aircraft",
       aircraft: this.flight.aircraft,
@@ -240,6 +250,24 @@ export class FlightSchoolShow {
    *  (null while the result holds between attempts). */
   get aircraftStateView(): TensorStateView | null {
     return this.flight === null ? null : this.flight.stateView();
+  }
+
+  /** The AI State chart's 10 ms instructor/AI lever history. Fresh
+   *  per attempt; read-only to the chart. */
+  readonly controlTrace = new ControlTrace();
+
+  /** The Astra monitor's read-only subject: the flying aircraft and its
+   *  simulation tick (null while the result holds between attempts). */
+  get monitorSubject(): {
+    aircraft: Aircraft; tick: number;
+    missionName: string; phaseIndex: number;
+  } | null {
+    return this.flight === null ? null : {
+      aircraft: this.flight.aircraft,
+      tick: this.flight.tick,
+      missionName: this.lesson.name,
+      phaseIndex: this.flight.cursor.index,
+    };
   }
 
   /** The AI log's delta column: the machine against the instructor's
@@ -316,7 +344,7 @@ export class FlightSchoolShow {
   }
 
   /**
-   * Advance by one 50 Hz tick — real time, every flight rendered as it
+   * Advance by one 100 Hz tick — real time, every flight rendered as it
    * flies, no shortcuts. The attempt flies until the machine lands or
    * its plan completes; the result holds a moment; the next attempt
    * begins (endlessly — the classroom never stops).
@@ -324,7 +352,14 @@ export class FlightSchoolShow {
   step(): void {
     if (this.flight !== null) {
       const flight = this.flight;
-      if (!flight.step()) {
+      const alive = flight.step();
+      // One vertex per 10 ms simulation tick, for BOTH hands — even on
+      // the attempt's final tick, so the chart ends where the flight did.
+      const outputs = this.tensorMonitor.sampleSeries(flight.aircraft,
+        flight.tick, this.lesson.name, flight.cursor.index);
+      this.controlTrace.sample(flight.tick, flight.instructorControls,
+        flight.aiControls, outputs);
+      if (!alive) {
         this.entry.flying = false;
         this.entry.dead = this.school.grounded(flight.aircraft.body);
         const byInstructor = flight.controlsMode === "instructor";

@@ -48,9 +48,9 @@ export enum Biome {
 
 /** The world's light direction — the one sun the whole landscape obeys
  *  (the terrain's relief shading, the objects' face shades, the
- *  shadows, the glare): azimuth ~200\u00b0, elevation ~20\u00b0, unit length. */
+ *  shadows, the glare): noon sun in the south, elevation ~20°, unit length. */
 export const SUN_DIR: readonly [number, number, number] = (() => {
-  const v = [-0.88, -0.32, 0.35];
+  const v = [-0.88, 0.0, 0.35];
   const l = Math.hypot(v[0], v[1], v[2]);
   return [v[0] / l, v[1] / l, v[2] / l];
 })();
@@ -157,10 +157,21 @@ const RIVER_VALLEY_W = 0.090;  // the river's valley, 3x the band: wide
  *  at every waterline (water at 0, the land never lower than this). */
 const LAND_MIN = 3.2;
 
+/** Smoothstep helper for the continuous render weights. */
+function smoothstep(a: number, b: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
 /** The world's tileable ground plan, one Biome per texel. */
 const MAP: Uint8Array = new Uint8Array(TEX * TEX);
 /** The same map's HEIGHT channel, metres above level 0. */
 const HEIGHT: Float32Array = new Float32Array(TEX * TEX);
+/** Smooth render weights per texel: RGBA = water, dry, rocky, forest;
+ *  grass is the remainder. The GPU and CPU ground shaders blend the
+ *  biome palettes continuously from these instead of snapping at hard
+ *  texel borders (SyndiNERD's smooth terrain colours). */
+const SMOOTH: Uint8Array = new Uint8Array(TEX * TEX * 4);
 {
   for (let ty = 0; ty < TEX; ty++) {
     const v = (ty + 0.5) / TEX;
@@ -176,7 +187,10 @@ const HEIGHT: Float32Array = new Float32Array(TEX * TEX);
       // the margin (0 at the midline, 1 at the band's edge) shapes the
       // valley — the water's width and its banks' gentle roll
       const riverMargin = Math.abs(vnoise(u, v, 5, 26) - 0.5) / RIVER_W;
-      const river = riverMargin < 1.0;      let biome: Biome;
+      const river = riverMargin < 1.0;
+      const m = 0.70 * vnoise(u, v, 9, 24)
+              + 0.30 * vnoise(u, v, 21, 25);
+      let biome: Biome;
       if (h < WATER_LEVEL || (river && h < RIVER_MAX_H)) {
         biome = Biome.Water;
       } else if (h < SHORE_LEVEL) {
@@ -184,8 +198,6 @@ const HEIGHT: Float32Array = new Float32Array(TEX * TEX);
       } else if (h > ROCK_LEVEL) {
         biome = Biome.Rocky;
       } else {
-        const m = 0.70 * vnoise(u, v, 9, 24)
-                + 0.30 * vnoise(u, v, 21, 25);
         biome = m > FOREST_M ? Biome.Forest
           : m < DRY_M && h > DRY_H ? Biome.Dry
           : Biome.Grass;
@@ -238,6 +250,40 @@ const HEIGHT: Float32Array = new Float32Array(TEX * TEX);
         }
         biome = Biome.Grass;             // the airfield's clearing + apron
       }
+      // Smooth render weights: continuous thresholds on the same
+      // noise fields (SyndiNERD's smoothstep colour transitions).
+      const waterH = 1.0 - smoothstep(WATER_LEVEL - 0.022,
+                                      WATER_LEVEL + 0.022, h);
+      const riverBand = 1.0 - smoothstep(0.75, 1.15, riverMargin);
+      const riverGate = 1.0 - smoothstep(RIVER_MAX_H - 0.05,
+                                         RIVER_MAX_H + 0.05, h);
+      const wWater = Math.min(1.0, Math.max(0.0,
+        Math.max(waterH, riverBand * riverGate)));
+      const wRock = smoothstep(ROCK_LEVEL - 0.055,
+                               ROCK_LEVEL + 0.055, h) * (1.0 - wWater);
+      const rem = (1.0 - wWater) * (1.0 - wRock);
+      const shore = smoothstep(WATER_LEVEL - 0.015,
+                               WATER_LEVEL + 0.025, h)
+        * (1.0 - smoothstep(SHORE_LEVEL - 0.035,
+                            SHORE_LEVEL + 0.035, h));
+      const dryUp = (1.0 - smoothstep(DRY_M - 0.055, DRY_M + 0.055, m))
+        * smoothstep(DRY_H - 0.045, DRY_H + 0.045, h);
+      const dryMix = Math.max(shore, dryUp);
+      let wDry = dryMix * rem;
+      let wForest = smoothstep(FOREST_M - 0.055, FOREST_M + 0.055, m)
+        * rem * (1.0 - dryMix);
+      // the airfield clearing: its smooth plateau apron is grass
+      const fieldMask = 1.0 - smoothstep(1.0, FIELD.rim, w);
+      const keep = 1.0 - fieldMask;
+      const wWaterOut = wWater * keep;
+      const wRockOut = wRock * keep;
+      const wDryOut = wDry * keep;
+      const wForestOut = wForest * keep;
+      const si = (ty * TEX + tx) * 4;
+      SMOOTH[si] = Math.round(Math.min(1, Math.max(0, wWaterOut)) * 255);
+      SMOOTH[si + 1] = Math.round(Math.min(1, Math.max(0, wDryOut)) * 255);
+      SMOOTH[si + 2] = Math.round(Math.min(1, Math.max(0, wRockOut)) * 255);
+      SMOOTH[si + 3] = Math.round(Math.min(1, Math.max(0, wForestOut)) * 255);
       MAP[ty * TEX + tx] = biome;
       HEIGHT[ty * TEX + tx] = elev;
     }
@@ -284,7 +330,7 @@ const MAXMIP: Float32Array[] = [];
 
 /** The hamlet layout at each road crossing: offsets from the crossing
  *  and the ridge axis — twelve houses flanking the two roads. */
-const HAMLET: readonly (readonly [number, number, "x" | "y"])[] = [
+export const HAMLET: readonly (readonly [number, number, "x" | "y"])[] = [
   [34, 34, "x"], [34, 62, "y"], [62, 34, "y"], [62, 62, "x"],
   [34, -34, "y"], [62, -34, "x"], [34, -62, "x"], [-62, 34, "x"],
   [-34, 34, "y"], [-34, 62, "x"], [-34, -34, "x"], [-62, -34, "y"],
@@ -321,6 +367,37 @@ export class LandUse {
   /** The biome map, raw — the GPU pipeline's biome texture. */
   biomesOf(): Uint8Array {
     return MAP;
+  }
+
+  /** The smooth render-weight map, raw — RGBA = water, dry, rocky,
+   *  forest; grass is the remainder (GPU's smooth colour texture). */
+  smoothWeightsOf(): Uint8Array {
+    return SMOOTH;
+  }
+
+  /** Bilinear smooth render weights at a world point (CPU twin of the
+   *  GPU's linear smoothTex sample). */
+  smoothWeightsAt(x: number, y: number):
+      [number, number, number, number] {
+    const gx = x / TEXEL - 0.5;
+    const gy = y / TEXEL - 0.5;
+    const ix = Math.floor(gx);
+    const iy = Math.floor(gy);
+    const sx = gx - ix;
+    const sy = gy - iy;
+    const x0 = ix & TEX_MASK;
+    const y0 = iy & TEX_MASK;
+    const x1 = (x0 + 1) & TEX_MASK;
+    const y1 = (y0 + 1) & TEX_MASK;
+    const sample = (xx: number, yy: number, c: number): number =>
+      SMOOTH[(yy * TEX + xx) * 4 + c]! / 255;
+    const out: [number, number, number, number] = [0, 0, 0, 0];
+    for (let c = 0; c < 4; c++) {
+      const a = sample(x0, y0, c) + (sample(x1, y0, c) - sample(x0, y0, c)) * sx;
+      const b = sample(x0, y1, c) + (sample(x1, y1, c) - sample(x0, y1, c)) * sx;
+      out[c] = a + (b - a) * sy;
+    }
+    return out;
   }
 
   /** The tallest terrain within the 2^lvl-texel block containing
@@ -384,120 +461,4 @@ export class LandUse {
   }
 }
 
-// --- the flora ----------------------------------------------------------------
-
-/** Tree density per biome: the forest is a forest, the grass and the
- *  dry carry lone specimens, rock and water stay bare. */
-const TREE_DENSITY: Readonly<Record<Biome, number>> = {
-  [Biome.Forest]: 0.85,
-  [Biome.Grass]: 0.02,
-  [Biome.Dry]: 0.008,
-  [Biome.Rocky]: 0.0,
-  [Biome.Water]: 0.0,
-};
-
-/** The landscape's plants, buildings and clouds, deterministic from
- *  the world. */
-export class Flora {
-  constructor(readonly land: LandUse) {}
-
-  /** The trees whose trunk stands inside the query rectangle, appended
-   *  to `out`. Dense in the forest, lone specimens elsewhere. */
-  treesNear(x0: number, y0: number, x1: number, y1: number,
-            out: TreeSpot[]): void {
-    const SP = 20.0;                        // the planting grid, m
-    for (let iy = Math.floor(y0 / SP); iy <= Math.floor(y1 / SP); iy++) {
-      for (let ix = Math.floor(x0 / SP); ix <= Math.floor(x1 / SP); ix++) {
-        const biome = this.land.biomeAt((ix + 0.5) * SP, (iy + 0.5) * SP);
-        if (hash01(ix, iy, 1) >= TREE_DENSITY[biome]) {
-          continue;
-        }
-        const x = (ix + 0.15 + 0.7 * hash01(ix, iy, 2)) * SP;
-        const y = (iy + 0.15 + 0.7 * hash01(ix, iy, 3)) * SP;
-        if (x < x0 || x > x1 || y < y0 || y > y1 || this.excluded(x, y)) {
-          continue;
-        }
-        if (this.land.biomeAt(x, y) === Biome.Water) {
-          continue;                        // never a tree in the water
-        }
-        out.push({
-          x, y,
-          h: 7.0 + 4.0 * hash01(ix, iy, 4),
-          r: 3.0 + 1.5 * hash01(ix, iy, 5),
-          conifer: hash01(ix, iy, 6) < 0.45,
-          shade: hash01(ix, iy, 7),
-        });
-      }
-    }
-  }
-
-  /** The hamlet houses whose centre stands inside the query rectangle,
-   *  appended to `out`. One hamlet per road crossing. */
-  housesNear(x0: number, y0: number, x1: number, y1: number,
-             out: HouseSpot[]): void {
-    const S = 4096.0;                      // the crossings' spacing, m
-    const L = 2560.0;                     // the crossings' phase
-    for (let j = Math.floor((y0 - L - 120) / S);
-         j <= Math.floor((y1 - L + 120) / S); j++) {
-      for (let i = Math.floor((x0 - L - 120) / S);
-           i <= Math.floor((x1 - L + 120) / S); i++) {
-        for (const [ox, oy, along] of HAMLET) {
-          const x = L + i * S + ox;
-          const y = L + j * S + oy;
-          if (x < x0 || x > x1 || y < y0 || y > y1) {
-            continue;
-          }
-          if (this.land.biomeAt(x, y) === Biome.Water) {
-            continue;                      // no houses in the lakes
-          }
-          const hx = Math.round(x);
-          const hy = Math.round(y);
-          out.push({
-            x, y, along,
-            w: 7.0 + 3.0 * hash01(hx, hy, 11),
-            d: 5.0 + 2.0 * hash01(hx, hy, 12),
-            wallH: 2.6 + 0.8 * hash01(hx, hy, 13),
-            roofH: 1.6 + 0.6 * hash01(hx, hy, 14),
-          });
-        }
-      }
-    }
-  }
-
-  /** The clouds whose cluster centre stands inside the query rectangle,
-   *  appended to `out`: big soft masses on a 1 km lattice, drifting at
-   *  1.5-2.6 km altitude — the same cloud over the same place, always. */
-  cloudsNear(x0: number, y0: number, x1: number, y1: number,
-             out: CloudSpot[]): void {
-    const SP = 1024.0;                      // the cloud lattice, m
-    for (let iy = Math.floor(y0 / SP); iy <= Math.floor(y1 / SP); iy++) {
-      for (let ix = Math.floor(x0 / SP); ix <= Math.floor(x1 / SP); ix++) {
-        if (hash01(ix, iy, 31) >= 0.30) {
-          continue;                         // most lattice cells stay clear
-        }
-        const x = (ix + 0.2 + 0.6 * hash01(ix, iy, 32)) * SP;
-        const y = (iy + 0.2 + 0.6 * hash01(ix, iy, 33)) * SP;
-        if (x < x0 || x > x1 || y < y0 || y > y1) {
-          continue;
-        }
-        out.push({
-          x, y,
-          alt: 1500.0 + 1100.0 * hash01(ix, iy, 34),
-          r: 270.0 + 480.0 * hash01(ix, iy, 35),
-          seedX: ix, seedY: iy,
-        });
-      }
-    }
-  }
-
-  /** Nothing plants on the airfield or the roads. */
-  private excluded(x: number, y: number): boolean {
-    const fx = (x - FIELD.cx) / FIELD.rx;
-    const fy = y / FIELD.ry;
-    if (fx * fx + fy * fy < FIELD.rim) {
-      return true;             // the whole carved apron stays clear
-    }
-    const [dx, dy] = this.land.roadDistances(x, y);
-    return Math.abs(dx) < 13.0 || Math.abs(dy) < 13.0;
-  }
-}
+export { Flora } from "./flora.js";

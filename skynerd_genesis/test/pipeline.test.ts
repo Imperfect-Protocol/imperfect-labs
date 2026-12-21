@@ -5,20 +5,52 @@
  * CPU reference in fpm-debug, and the renderer-independent gates come
  * with the plan's phases).
  */
+import { readFileSync } from "node:fs";
 import { check, finish, section } from "./harness.js";
-import { hash01v, WGSL_CHECKER, WGSL_COMMON } from "../src/pipeline/core/wgsl.js";
+import {
+  DEFAULT_FEATURES, GpuWorldRenderer, GROUND_GRADE, SKY_MOODS,
+  CRASH_FLOOR_EYE_M, IsoCamera, BoxGeometry,
+} from "imperfect-graphics";
+import { hash01v, WGSL_CHECKER, WGSL_COMMON } from "imperfect-graphics/core/wgsl";
 import { hash01 } from "../src/app/land.js";
-import { Camera } from "../src/pipeline/scene/camera.js";
-import { Clump } from "../src/pipeline/scene/clump.js";
-import { ConeGeometry } from "../src/pipeline/geometries/cone.js";
-import { QuadGeometry } from "../src/pipeline/geometries/quad.js";
-import { Light } from "../src/pipeline/scene/light.js";
-import { RenderClump, Scene } from "../src/pipeline/scene/scene.js";
-import { KernelQueue } from "../src/pipeline/core/kernel-queue.js";
-import type { WgpuRenderPassEncoder } from "../src/pipeline/types.js";
+import { Camera } from "imperfect-graphics/scene/camera";
+import { Clump } from "imperfect-graphics/scene/clump";
+import { ConeGeometry } from "imperfect-graphics/geometries/cone";
+import { QuadGeometry } from "imperfect-graphics/geometries/quad";
+import { Light } from "imperfect-graphics/scene/light";
+import { RenderClump, Scene } from "imperfect-graphics/scene/scene";
+import { KernelQueue } from "imperfect-graphics/core/kernel-queue";
+import type { WgpuRenderPassEncoder } from "imperfect-graphics/types";
 import {
   frustumPlanes, rayAabb, sphereCulled,
-} from "../src/pipeline/util/intersect.js";
+} from "imperfect-graphics/util/intersect";
+
+section("graphics: the app imports the imperfect-graphics package");
+{
+  check("the package surface is importable directly",
+    typeof GpuWorldRenderer.create === "function"
+    && typeof DEFAULT_FEATURES === "object"
+    && typeof GROUND_GRADE === "number"
+    && typeof SKY_MOODS === "object"
+    && typeof CRASH_FLOOR_EYE_M === "number"
+    && typeof IsoCamera === "function"
+    && typeof BoxGeometry === "function");
+  let localPipelineGone = false;
+  try {
+    readFileSync("src/pipeline/index.ts", "utf8");
+  } catch {
+    localPipelineGone = true;
+  }
+  check("the duplicated local src/pipeline tree is gone", localPipelineGone);
+  let localGraphicsShimGone = false;
+  try {
+    readFileSync("src/graphics.ts", "utf8");
+  } catch {
+    localGraphicsShimGone = true;
+  }
+  check("the local src/graphics.ts shim is gone (package import used)",
+    localGraphicsShimGone);
+}
 
 section("pipeline: the world renderer's laws, headless");
 
@@ -101,16 +133,16 @@ section("pipeline: the world renderer's laws, headless");
         `v=${quad.vertexCount} i=${quad.indexCount}`);
   const verts = quad.vertexCount;
   const stride = quad.stride;
-  check("the quad's stride is one vec3 (12 B)",
-        stride === 12, `stride=${stride}`);
+  check("the quad's stride is position + uv (20 B)",
+        stride === 20, `stride=${stride}`);
   const cone = new ConeGeometry(8);
-  // 9 ring verts (segments + 1 for the wrap seam) + apex + cap centre;
-  // 16 triangles = 48 index values
-  check("the 8-segment cone has 11 verts and 16 triangles",
-        cone.vertexCount === 11 && cone.indexCount === 48,
+  // 9 ring verts (segments + 1 for the wrap seam) + apex + cap centre +
+  // 9 cap ring verts; 16 triangles (8 side + 8 cap) = 48 index values
+  check("the 8-segment cone has 20 verts and 16 triangles",
+        cone.vertexCount === 20 && cone.indexCount === 48,
         `v=${cone.vertexCount} i=${cone.indexCount}`);
-  check("the cone's stride is pos + normal (24 B)",
-        cone.stride === 24, `stride=${cone.stride}`);
+  check("the cone's stride is position + normal + uv (32 B)",
+        cone.stride === 32, `stride=${cone.stride}`);
   void verts;
 }
 
